@@ -83,19 +83,25 @@ def regions(truth, flattest=FLATTEST):
     return busy <= ranked[int(flattest * (len(ranked) - 1))], busy >= ranked[int((1 - BUSIEST) * (len(ranked) - 1))]
 
 
-def texture(truth, flat):
-    """Where the truth (N, 3, H, W) has fine detail and no hard edge, as a mask (N, 1, H, W).
-
-    Fine detail: over the 17 px round a pixel its finest band is FINE times as strong as in the flat
-    region, or stronger. No hard edge: with detail under 6 px or so blurred away, its brightness moves
-    STEP 8-bit levels or less across any 5 px of those 17.
-    """
+def roughness(truth):
+    """The truth's (N, 3, H, W) finest band of brightness, how strong it is over the 17 px round each
+    pixel, and the most its brightness steps across any 5 px of those 17 with detail under 6 px or so
+    blurred away, each (N, 1, H, W) in 8-bit levels."""
     luma = planes(truth)[:, :1]
     fine = luma - blurred(luma, SIGMAS[0])
     around = lambda plane, side, pool: pool(torch.nn.functional.pad(plane, (side // 2,) * 4, mode="reflect"), side, 1)
     strength = around(fine * fine, 17, torch.nn.functional.avg_pool2d).sqrt()
     soft, highest = blurred(luma, SIGMAS[1]), torch.nn.functional.max_pool2d
-    step = around(around(soft, 5, highest) + around(-soft, 5, highest), 17, highest)
+    return fine, strength, around(around(soft, 5, highest) + around(-soft, 5, highest), 17, highest)
+
+
+def texture(truth, flat):
+    """Where the truth (N, 3, H, W) has fine detail and no hard edge, as a mask (N, 1, H, W).
+
+    Fine detail: roughness()'s strength is FINE times the finest band's in the flat region, or more.
+    No hard edge: its step is STEP 8-bit levels or less.
+    """
+    fine, strength, step = roughness(truth)
     return (strength >= FINE * fine[flat].pow(2).mean().sqrt()) & (step <= STEP)
 
 

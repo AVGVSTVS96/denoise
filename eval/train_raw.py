@@ -94,6 +94,13 @@ flat parts does not spare them: a network cannot tell faint texture from noise i
 given, so this is the trade LPIPS makes over a whole picture, with the edges kept out of it. The
 gain is there by 4,000 steps and only the cost grows after. A run without it is what it was.
 
+--calm 0.05 holds the calm parts still beside those terms: it adds, at that weight, the finest
+band's error where the truth's own finest band is no more than its grain (textured()'s floor), in
+the units the discriminator sees. It is L1 again on the one band the texture terms raise, in the
+one place nothing should be raised, so a network that cannot tell faint texture from noise pays
+for guessing texture on a wall. At weight 1 it pulls 100 to 300 times as hard there as the plain
+loss's finest band does; 0.05 is 5 to 15 times.
+
 --truth data/rawshift 0.25 takes that share of the joint crops from truth a sensor measured in full
 colour, PixelShift200's four shots a pixel apart (pixel_shift.py), in place of truth binned from one
 mosaic. It is used as it is, at the joint truth's size: nothing is binned, so it is as sharp as the
@@ -341,8 +348,9 @@ MEASURED = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
 WINDOW, NEAR, READER = 256, 17, 0.055
 #: textured(): the share of a crop taken as its flat part, how far round laid print nothing counts as
 #: texture, px, the least ink that is print, the width the texture's border is feathered by, px, and
-#: the finest band's unit for the discriminator, of a developed picture's -1 to 1: 2.5 levels in 255.
-CALM, CLEAR, INK, FEATHER, BAND = 0.05, 17, 0.02, 1.4, 0.02
+#: the finest band's unit for the discriminator, of a developed picture's -1 to 1: 2.5 levels in 255,
+#: and the least and most a crop's own floor counts as, in 8-bit levels.
+CALM, CLEAR, INK, FEATHER, BAND, GRAIN = 0.05, 17, 0.02, 1.4, 0.02, (0.75, 1.0)
 #: The joint network's twelve planes from the mosaic's four: red, green and blue, each at a 2x2 cell's
 #: four places in reading order. A colour goes where it was measured and the cell's mean elsewhere.
 SPREAD = (
@@ -803,26 +811,36 @@ def perceptual_loss(result, truth):
 
 
 def textured(shown, wanted, inked=None):
-    """developed()'s picture and truth as --textured's two terms see them, a pair for each: for the
+    """developed()'s picture and truth as --textured's terms see them, a pair for each: for the
     perceptual term the truth with the picture in place where the truth is textured, and the
-    truth; for the discriminator the two's finest bands there, in units of BAND, and nothing elsewhere.
+    truth; for the discriminator the two's finest bands there, in units of BAND, and nothing
+    elsewhere; for --calm the two's finest bands where the truth is calm, in those units.
 
-    Textured is quality.texture(), fine detail and no hard edge, each crop against its own calmest
-    CALM: a test has a whole photo's windows to find a flat part in, and a crop that is all cloth
-    has none, so the flattest third of it would be cloth, and cloth would then pass for the truth's
-    grain. Nowhere within CLEAR px of laid print is textured, inked (N', 1, H, W) for the first
-    crops, where it covers INK of a pixel or more. The border is feathered by FEATHER px so that no
-    seam marks it. Outside it each pair is one picture twice, so a term over a pair pulls on the
-    network's texture and on nothing else.
+    Textured is quality.texture()'s fine detail and no hard edge, against a floor in 8-bit levels:
+    the finest band of the crop's own calmest CALM, held within GRAIN. A crop that is all grass has
+    no calm part and one of sky and wall has a grain so faint that twice it is still a plain wall,
+    so the crop's own floor alone passes over the first and asks for grain on the second. Calm is
+    where the truth's finest band is no stronger than that floor. Nowhere within CLEAR px of laid
+    print is textured, inked (N', 1, H, W) for the first crops, where it covers INK of a pixel or
+    more. The border is feathered by FEATHER px so that no seam marks it.
     """
     with torch.no_grad():
-        truth = (wanted + 1) / 2
-        where = torch.cat([quality.texture(one, quality.regions(one, CALM)[0]) for one in truth.split(1)])
+        where, calm = [], []
+        for one in ((wanted + 1) / 2).split(1):
+            fine, strength, step = quality.roughness(one)
+            floor = fine[quality.regions(one, CALM)[0]].pow(2).mean().sqrt().clamp(*GRAIN)
+            where.append((strength >= quality.FINE * floor) & (step <= quality.STEP))
+            calm.append(strength <= floor)
+        where, calm = torch.cat(where), torch.cat(calm).float()
         if inked is not None:
             where[: len(inked)] &= torch.nn.functional.max_pool2d(inked, CLEAR, 1, CLEAR // 2) < INK
         share = quality.blurred(where.float(), FEATHER)
-    fine = lambda look: share * (look - quality.blurred(look, quality.SIGMAS[0])) / BAND
-    return (wanted + share * (shown - wanted), wanted), (fine(shown), fine(wanted))
+    fine = lambda look, part: part * (look - quality.blurred(look, quality.SIGMAS[0])) / BAND
+    return (
+        (wanted + share * (shown - wanted), wanted),
+        (fine(shown, share), fine(wanted, share)),
+        (fine(shown, calm), fine(wanted, calm)),
+    )
 
 
 def discriminator():
@@ -1629,6 +1647,8 @@ def main(args):
         raise SystemExit("--adversarial judges the joint crops' picture, for a --joint run")
     if args.textured and not (args.perceptual or args.adversarial):
         raise SystemExit("--textured holds --perceptual and --adversarial to texture, for a run with one of them")
+    if args.calm and not args.textured:
+        raise SystemExit("--calm holds the calm parts still beside --textured's terms, for a run with it")
     critic = discriminator().cuda() if args.adversarial else None
     critic_optimizer = (
         torch.optim.AdamW(critic.parameters(), lr=args.lr, betas=(0.5, 0.9), weight_decay=0, fused=True)
@@ -1817,9 +1837,11 @@ def main(args):
             if teacher and args.burst == 1 and not args.merged:
                 loss = loss + args.distil * picture_loss(picture, taught(teacher, noisy))
             if args.textured:
-                look, (shown, wanted) = textured(*developed(picture, truth), cover if printed else None)
+                look, (shown, wanted), still = textured(*developed(picture, truth), cover if printed else None)
                 if args.perceptual:
                     loss = loss + args.perceptual * bench_raw.perceptual()(*look).mean()
+                if args.calm:
+                    loss = loss + args.calm * torch.nn.functional.l1_loss(*still)
             elif args.perceptual:
                 loss = loss + args.perceptual * perceptual_loss(picture, truth)
             if reader and printed:
@@ -1984,6 +2006,12 @@ if __name__ == "__main__":
         "--textured",
         action="store_true",
         help="those two terms judge only where the truth has texture and no hard edge, the discriminator the finest band",
+    )
+    parser.add_argument(
+        "--calm",
+        type=float,
+        default=0,
+        help="with --textured, weight of the finest band's error where the truth is calm",
     )
     parser.add_argument("--bright", type=float, default=0, help="share of crops shown as a lit part of a dark photo")
     parser.add_argument(
