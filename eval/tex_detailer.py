@@ -79,13 +79,27 @@ def features(x0, raw, cameras, nulls, z, gains, jitter=False):
         level = x.new_empty(()).uniform_(0.9, 1.1) if jitter else 1
         units.append(vr.unpack(camera.whitener(x)(r) / level))
         snrs.append(torch.log((x.clamp_min(1e-8) / (camera.sigma(x) * level)).clamp_min(1e-8)))
-    mean, std = (torch.stack(v).to(x0)[:, :, None, None] for v in zip(*nulls, strict=True))
+    mean, std = (torch.stack(v).to(x0) for v in zip(*nulls, strict=True))
+    return described(x0, torch.stack(units), torch.stack(snrs), mean, std, z, gains)
+
+
+def conditioning(x0, raw, shot, read, root, mean, std, z, gains):
+    """features() from tensors alone, so one ONNX graph holds it: packed raw planes (N, 4, H/2, W/2), each
+    image's shot and read (N, 4), whitening root (N, 4, 4, Noise.root()), null mean and spread (N, 80)."""
+    signal = torch.stack([x0[:, 0, 0::2, 0::2], x0[:, 1, 0::2, 1::2], x0[:, 1, 1::2, 0::2], x0[:, 2, 1::2, 1::2]], 1)
+    sigma = (shot[..., None, None] * signal.clamp_min(0) + read[..., None, None]).clamp_min(1e-12).sqrt()
+    white = (root[..., None, None] * ((raw - signal) / sigma)[:, None]).sum(2)
+    snrs = torch.log((signal.clamp_min(1e-8) / sigma).clamp_min(1e-8))
+    return described(x0, F.pixel_shuffle(white, 2)[:, 0], snrs, mean, std, z, gains)
+
+
+def described(x0, units, snrs, mean, std, z, gains):
     stats = []
-    for i, (rho, var, m) in enumerate(pooled_acf(torch.stack(units), calm(x0, gains))):
+    for i, (rho, var, m) in enumerate(pooled_acf(units, calm(x0, gains))):
         slots = slice(40 * i, 40 * (i + 1))
-        s = ((rho - mean[:, slots]) / std[:, slots] * m.sqrt()).clamp(-30, 30)
+        s = ((rho - mean[:, slots, None, None]) / std[:, slots, None, None] * m.sqrt()).clamp(-30, 30)
         stats.extend(((var.clamp_min(1e-3).log() / 0.25).clamp(-4, 4), s))
-    return torch.cat([F.pixel_unshuffle(train_raw.tone(x0 * gains), 2), torch.stack(snrs), *stats, z], 1)
+    return torch.cat([F.pixel_unshuffle(train_raw.tone(x0 * gains), 2), snrs, *stats, z], 1)
 
 
 def evidence_gate(planes, evidence=EVIDENCE):

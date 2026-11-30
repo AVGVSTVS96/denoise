@@ -139,10 +139,13 @@ class Noise:
         """W at a signal, packed (..., 4, h, w): planes over each site's sigma, then through the inverse root
         of the correlation, so this noise comes out Normal(0, 1), each sample on its own. colour=False
         leaves the correlation out, the whitener a camera's cooking fools."""
-        sigma = self.sigma(signal)
-        values, vectors = torch.linalg.eigh(self.correlation.to(signal) if colour else torch.eye(4).to(signal))
-        root = vectors @ torch.diag(values.clamp_min(1e-6).rsqrt()) @ vectors.T
+        sigma, root = self.sigma(signal), self.root(signal, colour)
         return lambda planes: torch.einsum("ij,...jhw->...ihw", root, planes / sigma)
+
+    def root(self, like, colour=True):
+        """The inverse root of the correlation (4, 4) that whitener() mixes the sites by."""
+        values, vectors = torch.linalg.eigh(self.correlation.to(like) if colour else torch.eye(4).to(like))
+        return vectors @ torch.diag(values.clamp_min(1e-6).rsqrt()) @ vectors.T
 
 
 def correlation(pairs):

@@ -28,7 +28,10 @@ def estimate(packed):
     return torch.cat([shot, read, torch.stack([(corr(0, 1) + corr(3, 2)) / 2, corr(1, 2)], 1)], 1)
 
 
-def maps(packed, metadata=None, training=False):
+def settled(packed, metadata=None, training=False):
+    """The ten numbers the maps are made from, metadata where it is valid and estimated elsewhere, and
+    whether all ten were known. The estimate's medians and shape-bound sampling are not ONNX ops, so
+    an exported network takes these two as inputs."""
     estimated = estimate(packed.float())
     known = torch.zeros_like(estimated[:, :1], dtype=torch.bool)
     if metadata is not None:
@@ -39,7 +42,11 @@ def maps(packed, metadata=None, training=False):
             valid &= torch.rand_like(estimated[:, :1]) >= 0.25
         known = valid.all(1, keepdim=True)
         estimated = torch.where(valid, metadata, estimated)
-    shot, read, cooking = estimated.split((4, 4, 2), 1)
+    return estimated, known
+
+
+def mapped(packed, numbers, known, training=False):
+    shot, read, cooking = numbers.split((4, 4, 2), 1)
     mean = F.avg_pool2d(packed.float(), 5, 1, 2, count_include_pad=False).clamp_min(0)
     sigma = (shot[..., None, None] * mean + read[..., None, None] + 1e-8).sqrt()
     stops = (sigma / 0.01).log2()
@@ -47,6 +54,10 @@ def maps(packed, metadata=None, training=False):
         stops = stops + torch.empty_like(stops[:, :, :1, :1]).uniform_(-0.25, 0.25)
     extra = torch.cat([cooking, known.float()], 1)[..., None, None].expand(-1, -1, *mean.shape[-2:])
     return torch.cat([stops.clamp(-4, 4) / 4, extra], 1)
+
+
+def maps(packed, metadata=None, training=False):
+    return mapped(packed, *settled(packed, metadata, training), training)
 
 
 def from_profile(profile, gain, device):

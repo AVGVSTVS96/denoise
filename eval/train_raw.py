@@ -532,20 +532,18 @@ class LocalMean(torch.nn.Module):
     """The mean a block's attention is made from, over the side x side cells round each cell in place of
     the whole tile's, so how hard a flat is cleaned does not hang on what else the tile holds (Chu et
     al., ECCV 2022). Two box averages, across then down, each AveragePool in ONNX: cells past the
-    tile's edge are left out of the mean, and a window as wide as twice the map or wider takes the
-    whole map, which is the tile's mean again."""
+    tile's edge are left out of the mean, so a window as wide as twice the map or wider takes the
+    whole map, which is the tile's mean again. The window never depends on the map's size, so a
+    graph traced on a small tile runs a large one as PyTorch does."""
 
     def __init__(self, side):
         super().__init__()
         self.side = side
 
     def forward(self, x):
-        for axis in (-1, -2):
-            reach = min(self.side, 2 * x.shape[axis] - 1) // 2
-            kernel = (1, 2 * reach + 1) if axis == -1 else (2 * reach + 1, 1)
-            padding = (0, reach) if axis == -1 else (reach, 0)
-            x = torch.nn.functional.avg_pool2d(x, kernel, 1, padding, count_include_pad=False)
-        return x
+        reach = self.side // 2
+        x = torch.nn.functional.avg_pool2d(x, (1, 2 * reach + 1), 1, (0, reach), count_include_pad=False)
+        return torch.nn.functional.avg_pool2d(x, (2 * reach + 1, 1), 1, (reach, 0), count_include_pad=False)
 
 
 def localised(model, side):
