@@ -18,7 +18,7 @@ from dists_metric import Dists
 from stage2_chart import chart
 from tex_detailer import EVIDENCE, TexDetailerV2, evidence_gate, features, white_null
 
-WEIGHTS = {"spectrum": 1.5, "energy": 4.0, "silence": 4.0, "leak": 5.0, "dists": 2.0, "direction": 0.04}
+WEIGHTS = {"spectrum": 1.5, "energy": 3.5, "silence": 3.0, "leak": 5.0, "dists": 2.0, "direction": 0.04}
 
 
 def pooled(x):
@@ -77,10 +77,11 @@ def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed, f
     rho = pooled(delta * noise) / n2.clamp_min(1e-10)
     distance = (log_psd(luma) - log_psd(real)).abs().mean(-1)[:, None]
     w32 = F.avg_pool2d(weight, 2, 1)
+    pen = pooled(delta.abs()) + 2.0 * a2
     terms = {
         "spectrum": masked(distance, w32),
         "energy": masked((actual - wanted).abs() + (rms(a2) - rms(m2)).abs(), weight),
-        "silence": masked(pooled(delta.abs()) + 2.0 * a2, silent),
+        "silence": masked(pen, silent) + masked(pen, silent * gate),
         "leak": rho.square().mean(),
         "direction": masked(1 - pooled(delta * missing) / ((a2 + 0.05**2).sqrt() * rms(m2)), weight),
     }
