@@ -46,7 +46,9 @@ def chart(base, detail=None):
                 "worst_plane": abs_in.argmax().item(),
             }
             if detail is not None:
-                pictures = torch.cat([x0, detail(planes, x0, 1.0)]).cpu()
+                output, gate = detail.forward_with_gate(planes, x0, 1.0)
+                row["gate_mean"] = gate[..., y // 2 : (y + side) // 2, x // 2 : (x + side) // 2].mean().item()
+                pictures = torch.cat([x0, output]).cpu()
                 shown = (bench_raw.develop(pictures, wb, matrix) * exposure).clamp(0, 1).pow(1 / 2.2)
                 bands = vr.luma_fine(shown[..., y : y + side, x : x + side])
                 baseline, output = bands.square().mean((-2, -1)).sqrt().tolist()

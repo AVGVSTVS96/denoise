@@ -89,12 +89,29 @@ class TexDetailerV2(NAFNet):
         del self.ending
         train_raw.localised(self, 33)
         self.heads = nn.ModuleList([nn.Conv2d(c, 3, 1) for c in (96, 48)])
+        self.gate_features = nn.Sequential(
+            nn.Conv2d(98, 32, 1), nn.AvgPool2d(5, 1, 2, count_include_pad=False), nn.ReLU()
+        )
+        self.gate_logit = nn.Conv2d(32, 1, 1)
+        nn.init.zeros_(self.gate_logit.weight)
+        nn.init.constant_(self.gate_logit.bias, -3.0)
         self.scales = nn.ParameterList([nn.Parameter(torch.zeros(1, c, 1, 1)) for c in (96, 96, 48, 48)])
         for head in self.heads:
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
 
     def forward(self, planes, x0, alpha):
+        return self.forward_with_gate(planes, x0, alpha)[0]
+
+    def forward_with_gate(self, planes, x0, alpha):
+        # Standardization amplifies the wider bell in proportion to its sigma.
+        # Put both bells on the same scale for gate localization near boundaries.
+        wide = 16 + len(LAGS)
+        conditioning = torch.cat((planes[:, :wide], planes[:, wide:98] * (BELLS[0] / BELLS[1])), 1)
+        logits = self.gate_logit(self.gate_features(conditioning))
+        if logits.dtype != x0.dtype:
+            logits = logits.to(x0.dtype)
+        gate = F.interpolate(logits, scale_factor=2, mode="bilinear", align_corners=False).sigmoid()
         x = self.intro(planes)
         skips = []
         for encoder, down in zip(self.encoders, self.downs):
@@ -117,4 +134,4 @@ class TexDetailerV2(NAFNet):
         if detail.dtype != x0.dtype:
             detail = detail.to(x0.dtype)
         ratio = 0.35 * detail.tanh()
-        return x0 * (1 + alpha * ratio)
+        return x0 * (1 + alpha * (gate * ratio)), logits.sigmoid()

@@ -17,9 +17,9 @@ from dists_metric import Dists
 from stage2_chart import chart
 from tex_detailer import TexDetailerV2, features
 
-START = {"spectrum": 1.0, "energy": 2.0, "silence": 4.0, "leak": 0.5, "dists": 0.1, "direction": 0.05}
-BUDGET = {"spectrum": 1.0, "energy": 0.5, "silence": 1.0, "leak": 0.5, "dists": 0.3, "direction": 0.2}
-CAPS = {"spectrum": 2.0, "energy": 4.0, "silence": 6.0, "leak": 5.0, "dists": 2.0, "direction": 0.5}
+START = {"gate_bce": 4.0, "spectrum": 1.0, "energy": 2.0, "silence": 10.0, "leak": 0.5, "dists": 0.1, "direction": 0.05}
+BUDGET = {"spectrum": 1.0, "energy": 0.5, "silence": 1.5, "leak": 0.5, "dists": 0.3, "direction": 0.2}
+CAPS = {"spectrum": 2.0, "energy": 4.0, "silence": 10.0, "leak": 5.0, "dists": 2.0, "direction": 0.5}
 
 
 def pooled(x):
@@ -61,7 +61,7 @@ def log_psd(luma):
     return (smoothed[..., freq[:, None].square() + freq.square() > 0.1**2] + 1e-6).log()
 
 
-def losses(output, x0, truth, noisy, ink, metric, latent=None):
+def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed):
     # Demosaic the actual sensor noise separately to exclude demosaicing error on clean edges.
     noise_rgb = bench_raw.bilinear(noisy - (bench_raw.mosaiced(truth) if latent is None else latent))
     out, target, base, given = [(v + 1) * 0.5 for v in raw.developed(output, truth, x0, truth + noise_rgb)]
@@ -82,6 +82,8 @@ def losses(output, x0, truth, noisy, ink, metric, latent=None):
         "leak": rho.square().mean(),
         "direction": masked(1 - pooled(delta * missing) / (rms(a2) * rms(m2)), texture),
     }
+    gate_zone = F.avg_pool2d(gate_packed.float(), 8).clamp(1e-7, 1 - 1e-7)
+    terms["gate_bce"] = -(4 * texture * gate_zone.log() + silent * torch.log1p(-gate_zone)).mean()
     if metric is not None:
         terms["dists"] = metric(target + mask * (out - target), target).mean()
     metrics = {
@@ -95,20 +97,22 @@ def losses(output, x0, truth, noisy, ink, metric, latent=None):
 
 
 def head_norms(terms, model):
-    heads = tuple(model.heads.parameters())
+    def parameters(key):
+        return tuple((model.gate_logit if key == "gate_bce" else model.heads).parameters())
+
     return {
-        k: torch.stack([g.norm() for g in torch.autograd.grad(term, heads, retain_graph=True)]).norm().item()
+        k: torch.stack([g.norm() for g in torch.autograd.grad(term, parameters(k), retain_graph=True)]).norm().item()
         for k, term in terms.items()
     }
 
 
 def calibrate(norms, caps=None):
-    if any(not math.isfinite(x) or x <= 0 for x in norms.values()):
-        raise ValueError("step-300 minibatch needs finite, nonzero head gradients for every loss")
+    if any(not math.isfinite(norms[k]) or norms[k] <= 0 for k in BUDGET):
+        raise ValueError("step-300 minibatch needs finite, nonzero head gradients for every calibrated loss")
     raw_w = {k: budget * norms["spectrum"] / norms[k] for k, budget in BUDGET.items()}
     if caps is not None:
-        return {k: min(v, caps[k]) for k, v in raw_w.items()}
-    return raw_w
+        raw_w = {k: min(v, caps[k]) for k, v in raw_w.items()}
+    return raw_w | {"gate_bce": START["gate_bce"]}
 
 
 def record(path, row):
@@ -120,6 +124,11 @@ def snapshot(path, average, step, weights):
     temp = path.with_suffix(".tmp")
     torch.save({"model": average.state_dict(), "step": step, "weights": weights}, temp)
     temp.replace(path)
+
+
+def gate_means(rows):
+    flats = [v["gate_mean"] for k, v in rows.items() if not k.endswith("/fabric")]
+    return {"gate_flat_mean": sum(flats) / len(flats), "gate_fabric_mean": rows["12800/fabric"]["gate_mean"]}
 
 
 def killed(step, metrics, chart_rows):
@@ -168,11 +177,13 @@ def main(args):
                 z = torch.randn_like(raw.pack(noisy))
                 inputs = features(x0, noisy, cameras, nulls, z, jitter=True)
             with torch.autocast(device, torch.bfloat16):
-                output = model(inputs, x0, 1.0)
+                output, gate = model.forward_with_gate(inputs, x0, 1.0)
             use_dists = step % dists_interval == 0
-            terms, _metrics = losses(output, x0, truth, noisy, ink, metric if use_dists else None, latent)
+            terms, _metrics = losses(
+                output, x0, truth, noisy, ink, metric if use_dists else None, latent, gate_packed=gate
+            )
             norms = head_norms(terms, model) if step % 100 == 0 else None
-            if step != 300 or all(norm > 0 for norm in norms.values()):
+            if step != 300 or all(math.isfinite(norms[k]) and norms[k] > 0 for k in BUDGET):
                 break
         if norms is not None:
             if step == 300:
@@ -198,9 +209,16 @@ def main(args):
                 torch.cuda.synchronize()
             seconds_per_step = (time.monotonic() - started) / 100
             dists_interval = 2 if seconds_per_step > 0.45 else 1
+            rows = chart(base, average)
             record(
                 args.out / "checks.jsonl",
-                {"step": step, "seconds_per_step": seconds_per_step, "dists_interval": dists_interval},
+                {
+                    "step": step,
+                    "seconds_per_step": seconds_per_step,
+                    "dists_interval": dists_interval,
+                    **gate_means(rows),
+                    "chart": rows,
+                },
             )
         if step % 1000 == 0 or step == args.steps:
             with torch.no_grad():
@@ -210,13 +228,17 @@ def main(args):
                     cx0 = torch.cat([clean_up(tile, tile.mean().clamp_min(1e-8).item()) for tile in cn.split(1)])
                     cz = torch.randn_like(raw.pack(cn))
                     cin = features(cx0, cn, cc, cu, cz, jitter=False)
-                    _, ch = losses(average(cin, cx0, 1.0), cx0, ct, cn, ci, metric, cl)
+                    output, gate = average.forward_with_gate(cin, cx0, 1.0)
+                    _, ch = losses(output, cx0, ct, cn, ci, metric, cl, gate_packed=gate)
                     for k, v in ch.items():
                         agg[k] = agg.get(k, 0.0) + v.item() / 8.0
                 metrics = agg
                 rows = chart(base, average)
             stop = step in (1000, 3000) and killed(step, metrics, rows)
-            record(args.out / "checks.jsonl", {"step": step, "metrics": metrics, "chart": rows, "killed": stop})
+            record(
+                args.out / "checks.jsonl",
+                {"step": step, "metrics": metrics, "chart": rows, **gate_means(rows), "killed": stop},
+            )
             snapshot(args.out / f"ema-{(step // 1000) % 3}.pth", average, step, weights)
             if stop:
                 raise SystemExit(f"stage-2 kill gate at {step}; inspect checks.jsonl")

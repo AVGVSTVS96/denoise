@@ -22,13 +22,20 @@ def test_haar_and_output():
     torch.manual_seed(10)
     net = TexDetailerV2()
     count = sum(p.numel() for p in net.parameters())
-    assert count == 1628550 and count * 2 <= 5_000_000
+    assert count == 1631751 and count * 2 <= 5_000_000
     x = torch.rand(1, 3, 32, 48)
     p = torch.randn(1, 102, 16, 24)
-    assert torch.equal(x, net(p, x, 1))
+    output, gate = net.forward_with_gate(p, x, 1)
+    assert torch.equal(x, output) and torch.equal(x, net(p, x, 1))
+    torch.testing.assert_close(gate, torch.full_like(gate, -3).sigmoid())
     with torch.no_grad():
         for head in net.heads:
             head.weight.normal_()
+        net.gate_logit.weight.normal_()
+        fresh_noise = torch.cat((p[:, :98], torch.randn_like(p[:, 98:])), 1)
+        _, gate = net.forward_with_gate(p, x, 1)
+        assert gate.std() > 0
+        assert torch.equal(gate, net.forward_with_gate(fresh_noise, x, 1)[1])
     assert torch.equal(x, net(p, x, 0))
     out = net(p, x, 1)
     torch.testing.assert_close(out[:, 1:] * x[:, :1], x[:, 1:] * out[:, :1])
@@ -42,7 +49,7 @@ def test_export(tmp_path):
     model = TexDetailerV2().eval()
     with torch.no_grad():
         for name, param in model.named_parameters():
-            if any(s in name for s in ("beta", "gamma", "heads", "scales")):
+            if any(s in name for s in ("beta", "gamma", "heads", "scales", "gate_logit")):
                 param.uniform_(-0.2, 0.2)
     args = torch.randn(1, 102, 32, 48), torch.rand(1, 3, 64, 96), torch.tensor(0.8)
     path = tmp_path / "detail.onnx"
@@ -70,7 +77,9 @@ def test_export(tmp_path):
     feeds = {info.name: x.half().numpy() for info, x in zip(half.get_inputs(), args, strict=True)}
     actual = half.run(None, feeds)[0]
     reference = runtime.run(None, {k: v.astype(np.float32) for k, v in feeds.items()})[0]
-    assert np.max(np.abs(actual - reference)) < 0.002
+    err = np.max(np.abs(actual - reference))
+    print(f"fp16 {fp16.stat().st_size} bytes, max abs error {err:.9g}")
+    assert err < 0.002
 
 
 def test_training(tmp_path):
@@ -86,12 +95,14 @@ def test_training(tmp_path):
     planes = features(base, noisy, [camera], [white_null(base)], torch.randn(1, 4, 48, 48), jitter=True)
     assert planes.shape == (1, 102, 48, 48) and len(LAGS) == len(set(LAGS)) == 41
     for step in (299, 300):
-        terms, _ = losses(model(planes, base, 1.0), base, truth, noisy, None, metric)
+        output, gate = model.forward_with_gate(planes, base, 1.0)
+        terms, _ = losses(output, base, truth, noisy, None, metric, gate_packed=gate)
         weights = START
         if step == 300:
             norms = head_norms(terms, model)
             weights = calibrate(norms)
-            for k in weights:
+            assert weights["gate_bce"] == START["gate_bce"]
+            for k in BUDGET:
                 assert weights[k] * norms[k] / norms["spectrum"] == pytest.approx(BUDGET[k])
         opt.zero_grad()
         sum(weights[k] * v for k, v in terms.items()).backward()
@@ -161,3 +172,34 @@ def test_white_acf_and_jitter():
     a, b = [features(base, mosaic, [noise], [(mean, spread)], z, jitter=j) for j in (False, True)]
     assert torch.equal(a[:, :12], b[:, :12]) and torch.equal(a[:, -4:], b[:, -4:])
     assert not torch.equal(a[:, 16], b[:, 16])
+
+
+def test_spatial_gate_training():
+    torch.manual_seed(51)
+    model = TexDetailerV2()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4)
+    base = torch.full((1, 3, 64, 128), 0.25)
+    camera = vr.Noise.from_row({"shot": 0.0, "read": 0.01})
+    for step in range(101):
+        truth = base.clone()
+        truth[..., 64:] += 0.014 * torch.cos(torch.arange(64) * 1.5 + torch.rand(()) * 6.28)
+        noisy = vr.mosaic(truth) + 0.01 * torch.randn(1, 64, 128)
+        z = torch.randn(1, 4, 32, 64)
+        planes = features(base, noisy, [camera], [white_null(base)], z)
+        output, gate = model.forward_with_gate(planes, base, 1.0)
+        terms, metrics = losses(output, base, truth, noisy, None, None, gate_packed=gate)
+        if step == 100:
+            break
+        optimizer.zero_grad(set_to_none=True)
+        sum(START[k] * v for k, v in terms.items()).backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+
+    flat, textured = [part.mean().item() for part in gate.chunk(2, dim=-1)]
+    silent = metrics["silent_rms"].item()
+    energy = metrics["energy_ratio"].item()
+    print(
+        f"100 steps: gate flat {flat:.5f}, texture {textured:.5f}, silent RMS {silent:.5f}, energy ratio {energy:.5f}"
+    )
+    assert flat < 0.15 and textured > 0.5
+    assert silent < 0.03 and energy > 0.4
