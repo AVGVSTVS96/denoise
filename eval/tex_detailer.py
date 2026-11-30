@@ -108,15 +108,6 @@ def evidence_gate(planes, evidence=EVIDENCE):
     return z, torch.sigmoid(z - evidence) * (planes[:, 57:58] + 2.5).clamp(0, 1)
 
 
-def haar(ll, detail):
-    h, v, d = detail.split(1, 1)
-    return F.pixel_shuffle(torch.cat((ll + h + v + d, ll - h + v - d, ll + h - v - d, ll - h - v + d), 1) * 0.5, 2)
-
-
-def haar_idwt_ll0(fine, coarse):
-    return haar(haar(torch.zeros_like(coarse[:, :1]), coarse), fine)
-
-
 class TexDetailerV2(NAFNet):
     """Inputs: packed features, linear RGB base, scalar dial. Sensor size divisible by eight."""
 
@@ -124,12 +115,12 @@ class TexDetailerV2(NAFNet):
         super().__init__(NAFNetConfig(48, (2, 2), 4, (2, 2)), img_channel=102)
         del self.ending
         train_raw.localised(self, 33)
-        self.heads = nn.ModuleList([nn.Conv2d(c, 3, 1) for c in (96, 48)])
+        self.fine_head = nn.Sequential(
+            nn.Conv2d(49, 16, 3, padding=1), nn.GELU(), nn.Conv2d(16, 1, 3, padding=1, bias=False)
+        )
+        nn.init.zeros_(self.fine_head[-1].weight)
         self.evidence = evidence
         self.scales = nn.ParameterList([nn.Parameter(torch.zeros(1, c, 1, 1)) for c in (96, 96, 48, 48)])
-        for head in self.heads:
-            nn.init.zeros_(head.weight)
-            nn.init.zeros_(head.bias)
 
     def forward(self, planes, x0, alpha):
         return self.forward_with_gate(planes, x0, alpha)[0]
@@ -144,8 +135,7 @@ class TexDetailerV2(NAFNet):
             skips.append(x)
             x = down(x)
         x = self.middle_blks(x)
-        details = []
-        for level, (decoder, up, skip, head) in enumerate(zip(self.decoders, self.ups, reversed(skips), self.heads)):
+        for level, (decoder, up, skip) in enumerate(zip(self.decoders, self.ups, reversed(skips))):
             x = up(x) + skip
             for index, block in enumerate(decoder):
                 slot = 2 * level + index
@@ -153,10 +143,14 @@ class TexDetailerV2(NAFNet):
                 if level == 0:
                     z = z[..., ::2, ::2]
                 x = block(x) + self.scales[slot] * z
-            details.append(head(x))
-        detail = haar_idwt_ll0(details[1], details[0])
-        # Preserve sub-percent changes around 1 in the mixed-precision training path.
-        if detail.dtype != x0.dtype:
-            detail = detail.to(x0.dtype)
+        up = F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
+        z_full = F.pixel_shuffle(planes[:, 98:102], 2)
+        raw_detail = self.fine_head(torch.cat((up, z_full), 1))
+        if raw_detail.dtype != x0.dtype:
+            raw_detail = raw_detail.to(x0.dtype)
+        # Removing a constant leaves the high-pass unchanged and makes constant fields exactly zero
+        # even when the normalized Gaussian taps sum to slightly more than one in floating point.
+        centered = raw_detail - raw_detail[..., :1, :1]
+        detail = centered - vr.blur(centered[:, 0], 2.0)[:, None]
         ratio = 0.35 * detail.tanh()
         return x0 * (1 + alpha * gate * ratio), packed

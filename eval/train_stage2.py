@@ -18,7 +18,7 @@ from dists_metric import Dists
 from stage2_chart import chart
 from tex_detailer import EVIDENCE, TexDetailerV2, evidence_gate, features, white_null
 
-WEIGHTS = {"spectrum": 2.0, "energy": 4.5, "silence": 2.5, "leak": 5.0, "dists": 2.0, "direction": 0.04}
+WEIGHTS = {"spectrum": 2.0, "energy": 4.0, "silence": 3.0, "leak": 5.0, "dists": 4.0, "direction": 0.04, "gan": 0.3}
 
 
 def pooled(x):
@@ -60,7 +60,27 @@ def log_psd(luma):
     return (smoothed[..., freq[:, None].square() + freq.square() > 0.1**2] + 1e-6).log()
 
 
-def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed, flat):
+def fine_discriminator():
+    return raw.discriminator(in_channels=1)
+
+
+def adversarial(critic, optimizer, real, fake, weight, step):
+    critic.train().requires_grad_(True)
+    real_score = critic(real.detach())
+    fake_score = critic(fake.detach())
+    patch_w = F.interpolate(weight, size=real_score.shape[-2:], mode="area")
+    loss = masked(F.relu(1 - real_score) + F.relu(1 + fake_score), patch_w)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+    critic.eval().requires_grad_(False)
+    generator_loss = masked(-critic(fake), patch_w) if step >= 200 else fake.new_zeros(())
+    return loss.detach(), generator_loss
+
+
+def losses(
+    output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed, flat, critic=None, critic_optimizer=None, step=0
+):
     # Demosaic the actual sensor noise separately to exclude demosaicing error on clean edges.
     noise_rgb = bench_raw.bilinear(noisy - (bench_raw.mosaiced(truth) if latent is None else latent))
     out, target, base, given = [(v + 1) * 0.5 for v in raw.developed(output, truth, x0, truth + noise_rgb)]
@@ -73,7 +93,8 @@ def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed, f
     weight = texture * gate
     silent = 1 - texture
     mask = F.interpolate(weight, scale_factor=16, mode="nearest")
-    actual, wanted = (rms(pooled(fine(v).square())) for v in (luma, real))
+    out_band, real_band = fine(luma), fine(real)
+    actual, wanted = (rms(pooled(v.square())) for v in (out_band, real_band))
     rho = pooled(delta * noise) / n2.clamp_min(1e-10)
     distance = (log_psd(luma) - log_psd(real)).abs().mean(-1)[:, None]
     w32 = F.avg_pool2d(weight, 2, 1)
@@ -86,7 +107,11 @@ def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed, f
         "direction": masked(1 - pooled(delta * missing) / ((a2 + 0.05**2).sqrt() * rms(m2)), weight),
     }
     if metric is not None:
-        terms["dists"] = metric(target + mask * (out - target), target).mean()
+        terms["dists"] = (
+            metric(target + mask * (out - target), target).mean() / mask.mean().clamp_min(0.02)
+            if mask.sum() > 0
+            else output.new_zeros(())
+        )
     # Measure flat_gate and flat_rms on interior flat cells (>32 px from boundary bleed) when present.
     flat_interior = (flat > 0.99).float() * (1 - F.max_pool2d((flat < 0.99).float(), 5, 1, 2))
     flat_eval = flat_interior if flat_interior.sum().item() > 0 else flat
@@ -105,6 +130,13 @@ def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed, f
         "silent_count": silent.sum(),
         "texture_count": texture.sum(),
     }
+    if critic is not None:
+        terms["gan"] = output.new_zeros(())
+        if weight.sum() > 0:
+            fake_band = real_band + mask * (out_band - real_band)
+            metrics["critic_loss"], terms["gan"] = adversarial(
+                critic, critic_optimizer, 20 * real_band, 20 * fake_band, weight, step
+            )
     return terms, metrics
 
 
@@ -128,9 +160,11 @@ def summarize(s):
 
 def head_norms(terms, model):
     return {
-        k: torch.stack([g.norm() for g in torch.autograd.grad(term, model.heads.parameters(), retain_graph=True)])
+        k: torch.stack([g.norm() for g in torch.autograd.grad(term, model.fine_head.parameters(), retain_graph=True)])
         .norm()
         .item()
+        if term.requires_grad
+        else 0.0
         for k, term in terms.items()
     }
 
@@ -140,9 +174,12 @@ def record(path, row):
         print(json.dumps(row, allow_nan=False), file=f)
 
 
-def snapshot(path, average, step, weights):
+def snapshot(path, average, step, weights, critic=None):
     temp = path.with_suffix(".tmp")
-    torch.save({"model": average.state_dict(), "step": step, "weights": weights, "evidence": average.evidence}, temp)
+    state = {"model": average.state_dict(), "step": step, "weights": weights, "evidence": average.evidence}
+    if critic is not None:
+        state["critic"] = critic.state_dict()
+    torch.save(state, temp)
     temp.replace(path)
 
 
@@ -296,17 +333,22 @@ def main(args):
             raise SystemExit(1)
         return
     model = TexDetailerV2(args.evidence).to(device)
+    critic = None if args.no_gan else fine_discriminator().to(device)
+    critic_optimizer = None if critic is None else torch.optim.AdamW(critic.parameters(), lr=2e-4, betas=(0.0, 0.9))
     start_step = 0
     if args.resume is not None:
         state = torch.load(args.resume, map_location=device, weights_only=True)
+        if any(k.startswith("heads.") for k in state["model"]):
+            raise ValueError("Legacy Haar checkpoint is incompatible with the full-resolution fine head")
+        if critic is not None and "critic" in state:
+            critic.load_state_dict(state["critic"])
         model.load_state_dict(state["model"])
         start_step = int(state.get("step", 0))
     else:
         with torch.no_grad():
             for scale in model.scales:
                 scale.fill_(0.1)
-            for head in model.heads:
-                torch.nn.init.normal_(head.weight, 0.0, 1e-2)
+            torch.nn.init.normal_(model.fine_head[-1].weight, 0.0, 1e-2)
     average = copy.deepcopy(model).eval().requires_grad_(False)
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4)
     metric = Dists(offline=True).to(device).eval().requires_grad_(False)
@@ -319,7 +361,7 @@ def main(args):
         inputs, x0, truth, noisy, latent, ink, flat = batch(crops, args.batch, clean_up, True)
         with torch.autocast(device, torch.bfloat16):
             output, gate = model.forward_with_gate(inputs, x0, 1.0)
-        terms, _ = losses(
+        terms, stats = losses(
             output,
             x0,
             truth,
@@ -329,6 +371,9 @@ def main(args):
             latent,
             gate_packed=gate,
             flat=flat,
+            critic=critic,
+            critic_optimizer=critic_optimizer,
+            step=step,
         )
         if step % 100 == 0:
             norms = head_norms(terms, model)
@@ -337,6 +382,7 @@ def main(args):
                 {
                     "step": step,
                     "norms": norms,
+                    "critic_loss": float(stats["critic_loss"]) if "critic_loss" in stats else None,
                     "weights": weights,
                     "weighted": {k: v * weights[k] for k, v in norms.items()},
                 },
@@ -367,7 +413,7 @@ def main(args):
             )
         if step % 1000 == 0 or step == args.steps:
             stop = check_models(args.out / "checks.jsonl", step, model, average, base, crops, args.batch, clean_up)
-            snapshot(args.out / f"ema-{(step // 1000) % 3}.pth", average, step, weights)
+            snapshot(args.out / f"ema-{(step // 1000) % 3}.pth", average, step, weights, critic)
             if stop:
                 raise SystemExit(f"stage-2 kill gate at {step}; inspect checks.jsonl")
 
@@ -376,6 +422,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--no-gan", action="store_true")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--scene-null", action="store_true")
     parser.add_argument("--p1-only", action="store_true")

@@ -178,13 +178,13 @@ def test_stage2_graph_is_end_to_end(tmp_path):
     detail = TexDetailerV2().eval()
     with torch.no_grad():
         for name, p in detail.named_parameters():
-            if any(s in name for s in ("beta", "gamma", "heads", "scales")):
+            if any(s in name for s in ("beta", "gamma", "fine_head", "scales")):
                 p.uniform_(-0.2, 0.2)
     fp32, fp16 = stage2(detail, tmp_path / "stage2", side=32)
     ops = standard_ops(fp16)
     size = fp16.stat().st_size
     print("stage 2 ops", ops, f"fp16 {size} bytes, fp32 {fp32.stat().st_size} bytes")
-    assert size <= 4_500_000
+    assert size <= 4_200_000
     assert {"Pad", "Conv", "MaxPool", "AveragePool", "Sigmoid", "Resize"} <= set(ops)
     for height, width in ((96, 128), (160, 72)):
         x0, raw, camera, null, z, gain = scene(6, height, width)

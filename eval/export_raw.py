@@ -20,7 +20,7 @@ gives every setting of the dial.
 Half precision runs only the network's blocks, downs, ups and heads, and of those leaves in fp32 the
 layer norms and the attention's local means. Everything else stays fp32: the physics maps, calm(),
 the residual's whitening and correlations, which the null standardises to differences fp16 cannot
-hold, the evidence gate, and the wavelet and dial that make the picture.
+hold, the evidence gate, and the Gaussian high-pass and dial that make the picture.
 """
 
 import argparse

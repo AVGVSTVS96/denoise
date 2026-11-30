@@ -911,12 +911,12 @@ def textured(shown, wanted, inked=None):
     )
 
 
-def discriminator():
+def discriminator(in_channels=3):
     """The network --adversarial trains against: pix2pix's patch discriminator, which gives every 70 px
     patch of a developed picture a score, high for the truth's and low for the network's. Each layer is
     held to a spectral norm of 1 in place of batch normalisation, which four pictures a step cannot feed."""
     conv = lambda a, b, stride: torch.nn.utils.parametrizations.spectral_norm(torch.nn.Conv2d(a, b, 4, stride, 1))
-    layers = [conv(3, 64, 2), conv(64, 128, 2), conv(128, 256, 2), conv(256, 512, 1)]
+    layers = [conv(in_channels, 64, 2), conv(64, 128, 2), conv(128, 256, 2), conv(256, 512, 1)]
     return torch.nn.Sequential(
         *[part for layer in layers for part in (layer, torch.nn.LeakyReLU(0.2, True))], conv(512, 1, 1)
     )
@@ -1710,7 +1710,7 @@ def audit(clean_up, isos=(12800, 25600)):
     found, leaks = {}, []
     for iso in isos:
         k = chart_isos.index(iso)
-        run = lambda mosaic: shown(clean_up(mosaic, means[k]))
+        run = lambda mosaic, mean=means[k]: shown(clean_up(mosaic, mean))
         for name, (window, *box) in FLAT_CUTS.items():
             at = windows[window]
             frame = frames[k][at : at + 1]

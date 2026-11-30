@@ -12,23 +12,22 @@ from onnxconverter_common.float16 import convert_float_to_float16
 import train_raw
 import verify_raw as vr
 from dists_metric import Dists
-from tex_detailer import LAGS, TexDetailerV2, evidence_gate, features, framed, haar_idwt_ll0, pooled_acf, white_null
-from train_stage2 import WEIGHTS, head_norms, killed, losses, snapshot, white_check
+from tex_detailer import LAGS, TexDetailerV2, evidence_gate, features, framed, pooled_acf, white_null
+from train_stage2 import WEIGHTS, fine_discriminator, head_norms, killed, losses, snapshot, white_check
 
 
-def test_haar_and_output():
+def test_zero_dc_and_shift_equivariance():
     torch.manual_seed(10)
     net = TexDetailerV2()
     count = sum(p.numel() for p in net.parameters())
-    assert count == 1628550 and count * 2 <= 5_000_000
+    assert count == 1635328 and count * 2 <= 5_000_000
     x = torch.rand(1, 3, 32, 48)
     p = torch.randn(1, 102, 16, 24)
     output, gate = net.forward_with_gate(p, x, 1)
     assert torch.equal(x, output) and torch.equal(x, net(p, x, 1))
     assert torch.equal(gate, evidence_gate(p)[1]) and not gate.requires_grad
     with torch.no_grad():
-        for head in net.heads:
-            head.weight.normal_()
+        net.fine_head[-1].weight.normal_()
         fresh_noise = torch.cat((p[:, :98], torch.randn_like(p[:, 98:])), 1)
         _, gate = net.forward_with_gate(p, x, 1)
         assert gate.std() > 0
@@ -37,8 +36,26 @@ def test_haar_and_output():
     out = net(p, x, 1)
     torch.testing.assert_close(out[:, 1:] * x[:, :1], x[:, 1:] * out[:, :1])
     assert (F.avg_pool2d(out - x, 4).abs() > 1e-4).any()
-    coef = haar_idwt_ll0(torch.randn(1, 3, 16, 24), torch.randn(1, 3, 8, 12))
-    assert F.avg_pool2d(coef, 4).abs().max() < 1e-6
+    # Hold the packed conditioning fixed to isolate single-sensor-pixel translations of the head.
+    with torch.no_grad():
+        # Give the decoder spatially uniform features so translating z moves the full head input.
+        net.intro.weight.zero_()
+        net.intro.bias.zero_()
+        for down in net.downs:
+            down.weight.zero_()
+            down.bias.zero_()
+        p[:, 58:98] = 4
+        p[:, 57] = 0
+        base = torch.ones_like(x)
+        z = F.pixel_shuffle(p[:, 98:], 2)
+        out = net(p, base, 1).roll((1, 1), (-2, -1))
+        p[:, 98:] = F.pixel_unshuffle(z.roll((1, 1), (-2, -1)), 2)
+        shifted = net(p, base, 1)
+        torch.testing.assert_close(out[..., 9:-9, 9:-9], shifted[..., 9:-9, 9:-9])
+        assert shifted.std() > 0.01
+        hook = net.fine_head.register_forward_hook(lambda _, args, value: torch.full_like(value, 0.31))
+        assert torch.equal(net(p, base, 1), base)
+        hook.remove()
 
 
 def test_export(tmp_path):
@@ -46,7 +63,7 @@ def test_export(tmp_path):
     model = TexDetailerV2().eval()
     with torch.no_grad():
         for name, param in model.named_parameters():
-            if any(s in name for s in ("beta", "gamma", "heads", "scales")):
+            if any(s in name for s in ("beta", "gamma", "fine_head", "scales")):
                 param.uniform_(-0.2, 0.2)
     args = torch.randn(1, 102, 32, 48), torch.rand(1, 3, 64, 96), torch.tensor(0.8)
     args[0][:, 58:98, :, 24:] *= 2  # Exercise both closed and open gates in the export.
@@ -98,19 +115,43 @@ def test_training(tmp_path):
     assert planes.shape == (1, 102, 48, 48) and len(LAGS) == len(set(LAGS)) == 41
     flat = torch.zeros_like(truth[:, :1])
     flat[..., :48] = 1
-    for step in range(5):
+    critic = fine_discriminator()
+    critic_opt = torch.optim.AdamW(critic.parameters(), lr=2e-4, betas=(0.0, 0.9))
+    diluted = []
+    metric.register_forward_hook(lambda _, args, value: diluted.append(value.detach().mean()))
+    for step in (1, 200):
         output, gate = model.forward_with_gate(planes, base, 1.0)
-        terms, _ = losses(output, base, truth, noisy, None, metric, gate_packed=gate, flat=flat)
+        terms, stats = losses(
+            output,
+            base,
+            truth,
+            noisy,
+            None,
+            metric,
+            gate_packed=gate,
+            flat=flat,
+            critic=critic,
+            critic_optimizer=critic_opt,
+            step=step,
+        )
         weights = WEIGHTS
-        if step == 4:
-            assert all(np.isfinite(list(head_norms(terms, model).values())))
+        assert stats["critic_loss"] > 0
+        coverage = stats["texture_open_sum"] / stats["cells"]
+        torch.testing.assert_close(terms["dists"], diluted[-1] / coverage.clamp_min(0.02))
+        if step == 1:
+            assert terms["gan"] == 0
+        else:
+            norms = head_norms(terms, model)
+            assert norms["gan"] > 0
+            assert all(np.isfinite(list(norms.values())))
         opt.zero_grad()
         sum(weights[k] * v for k, v in terms.items()).backward()
         opt.step()
     assert not torch.equal(model(planes, base, 1.0), base)
     path = tmp_path / "ema.pth"
-    snapshot(path, model, 5, weights)
+    snapshot(path, model, 200, weights, critic)
     state = torch.load(path, weights_only=True)
+    fine_discriminator().load_state_dict(state["critic"])
     other = TexDetailerV2()
     other.load_state_dict(state["model"])
     assert torch.equal(other(planes, base, 1.0), model(planes, base, 1.0))
@@ -271,7 +312,7 @@ def test_check_models(tmp_path, monkeypatch, failing):
         return {}, {"test": 1}
 
     monkeypatch.setattr(train, "losses", loss_stub)
-    monkeypatch.setattr(train, "summarize", lambda s: {"flat_rms": 0, "silent_rms": 0})
+    monkeypatch.setattr(train, "summarize", lambda s: {"flat_rms": 0, "silent_rms": 0, "rho": 0})
     log = tmp_path / "checks.jsonl"
     assert train.check_models(log, 2000, live, average, None, None, 2, None)
     assert len(calls) == 16
