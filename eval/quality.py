@@ -277,3 +277,58 @@ def measure_v2(result, truth, flat, textured):
         "texture_psd": masked_psd(result, truth, textured),
         "flat_psd": masked_psd(result, truth, flat),
     }
+
+
+def leak_windows(made, clean, noisy, window=8, zone=1.0):
+    """How much of the input's own fine-band noise a result passes on, window by window.
+
+    made, clean and noisy are planes (N, C, H, W) on one scale: packed RGGB or a picture. The noise
+    is noisy less clean, and H() each plane's finest band, what a blur of SIGMAS[0] takes away. Over
+    each window of window px a side:
+
+    rho = <H(made - clean), H(noise)> / <H(noise), H(noise)>, 1 when the noise came through whole;
+    silent, where the truth's band could not be told from the noise: a * sqrt(N) / sigma < zone, with
+    a the truth's band RMS, sigma the noise's and N the window's samples. One tone curve stretches a
+    and sigma alike, so the ratio is the same before and after development.
+
+    Both (N, 1, H / window, W / window).
+    """
+    fine = lambda planes: planes - blurred(planes, SIGMAS[0])
+    error, noise, truth = fine(made - clean), fine(noisy - clean), fine(clean)
+    pooled = lambda values: torch.nn.functional.avg_pool2d(values.mean(1, keepdim=True), window)
+    energy = pooled(noise * noise)
+    rho = pooled(error * noise) / (energy + 1e-12)
+    samples = window * window * made.shape[1]
+    silent = pooled(truth * truth).sqrt() * samples**0.5 < zone * energy.sqrt()
+    return rho, silent
+
+
+def leak_rho(made, clean, noisy, window=8, zone=1.0):
+    """leak_windows()'s rho over the silent windows, and their share of all; rho is None where none are silent."""
+    rho, silent = leak_windows(made, clean, noisy, window, zone)
+    share = silent.float().mean().item()
+    return (rho[silent].mean().item() if silent.any() else None), share
+
+
+def grain(picture):
+    """The finest band of a picture's (N, 3, H, W, 0 to 1) brightness as its RMS in 8-bit levels: what
+    a flat holds of noise, as the visual audit counts it."""
+    luma = planes(picture)[:, :1]
+    return (luma - blurred(luma, 1.0)).pow(2).mean().sqrt().item()
+
+
+def crop_swap_ratio(run, frame, box, crop=256):
+    """How far a model cleans the same pixels differently by what else is in the tile.
+
+    run takes a frame or a crop of it, (N, ..., H, W), and gives its picture (N, 3, H, W) from 0 to 1;
+    box is (top, left, side) of a flat cut inside frame. The cut's grain() inside the whole frame over
+    its grain() inside a crop px a side around it, even-aligned so a mosaic keeps its pattern: 1 for a
+    model the tile does not move, and the visual audit's grey wall 2 at 0.58 / 0.15 for r8-p00.
+    """
+    top, left, side = box
+    height, width = frame.shape[-2:]
+    y = max(0, min(top + side // 2 - crop // 2, height - crop)) // 2 * 2
+    x = max(0, min(left + side // 2 - crop // 2, width - crop)) // 2 * 2
+    whole = run(frame)[..., top : top + side, left : left + side]
+    alone = run(frame[..., y : y + crop, x : x + crop])[..., top - y : top - y + side, left - x : left - x + side]
+    return grain(whole) / max(grain(alone), 1e-6)

@@ -262,6 +262,18 @@ of the truth's detail the picture holds where the truth is busy and what else it
 "texture_wrong", that band where the truth is textured (quality.texture). They are not "kept" and
 "invented", which stay as they were: one size, over the whole picture.
 
+--local-sca 33 makes every block's attention from the mean over the 33 x 33 cells round each cell, in
+that block's own cells, in place of the whole tile's mean (LocalMean), in training and wherever the
+weights are loaded after (run.json keeps it; a run without it keeps the mean it trained with). A flat
+is then cleaned as hard in a 1,024 px tile of lamps and foliage as in a crop of itself.
+--leak-loss 0.2 adds that weight of relu(rho) squared, where rho is the share of the laid-over noise
+that comes through in phase (quality.leak_windows), over the 16 px windows where the truth's fine band
+cannot be told from the noise, on the crops under laid-over noise: "leak" on --batch's crops and
+"leak_rgb" on the joint ones, each in gradients.jsonl beside the other terms. Every check logs
+"leak_rho" on the held-out real frames, "train_leak_rho" and "train_leak_silent" (the share of
+windows the loss saw) with it, and on the GR IIIx chart's flats "crop_swap_*", a cut's grain in its
+512 px window over its grain in a 256 px crop, and "chart_leak_rho" (audit()).
+
 --held data/bench/night/held.json leaves the scenes that file names out of training: the ones
 bench_raw.py's night test scores, which a model has to meet for the first time there.
 """
@@ -516,14 +528,45 @@ class Mean(torch.nn.Module):
         return self.edge * ring.mean((-2, -1), True) + (1 - self.edge) * x[..., 1:-1, 1:-1].mean((-2, -1), True)
 
 
+class LocalMean(torch.nn.Module):
+    """The mean a block's attention is made from, over the side x side cells round each cell in place of
+    the whole tile's, so how hard a flat is cleaned does not hang on what else the tile holds (Chu et
+    al., ECCV 2022). Two box averages, across then down, each AveragePool in ONNX: cells past the
+    tile's edge are left out of the mean, and a window as wide as twice the map or wider takes the
+    whole map, which is the tile's mean again."""
+
+    def __init__(self, side):
+        super().__init__()
+        self.side = side
+
+    def forward(self, x):
+        for axis in (-1, -2):
+            reach = min(self.side, 2 * x.shape[axis] - 1) // 2
+            kernel = (1, 2 * reach + 1) if axis == -1 else (2 * reach + 1, 1)
+            padding = (0, reach) if axis == -1 else (reach, 0)
+            x = torch.nn.functional.avg_pool2d(x, kernel, 1, padding, count_include_pad=False)
+        return x
+
+
+def localised(model, side):
+    """A model whose every block's attention is made from LocalMean(side), side in that block's own cells."""
+    for stage in (*model.encoders, model.middle_blks, *model.decoders):
+        for block in stage:
+            block.sca[0] = LocalMean(side)
+    return model
+
+
 def as_trained(model, weights):
     """A model with every block's attention fed the mean its run's crops gave it (Mean), whatever the
-    tile: a crop is the first of --size in the run.json beside the weights. A model without one
-    keeps the plain mean."""
+    tile: a crop is the first of --size in the run.json beside the weights. A run with --local-sca
+    keeps the local mean it trained with (LocalMean). A model without a run.json keeps the plain mean."""
     run = pathlib.Path(weights).with_name("run.json")
     if not run.exists():
         return model
-    side = int(np.ravel(json.loads(run.read_text())["size"])[0])
+    settings = json.loads(run.read_text())
+    if settings.get("local_sca"):
+        return localised(model, settings["local_sca"])
+    side = int(np.ravel(settings["size"])[0])
     for level, stage in zip((0, 1, 2, 3, 4, 3, 2, 1, 0), (*model.encoders, model.middle_blks, *model.decoders)):
         cells = side >> level + 1
         for block in stage:
@@ -1616,11 +1659,74 @@ def mean_of(by_iso, part, digits):
     return round(float(np.mean([row[part] for row in by_iso.values()])), digits)
 
 
+def leak_penalty(made, clean, noisy, chosen=None):
+    """The leak of noise a result passes on where the truth is silent (quality.leak_windows), on mosaics
+    (N, H, W): the mean of relu(rho) squared over those windows, their mean rho and their share of all,
+    over the crops chosen (N,) alone when it is given."""
+    rho, silent = quality.leak_windows(pack(made), pack(clean), pack(noisy))
+    if chosen is not None:
+        silent = silent & chosen.view(-1, 1, 1, 1)
+    count = silent.sum().clamp_min(1)
+    on = lambda values: torch.where(silent, values, 0).sum() / count
+    return on(rho.relu().square()), on(rho).detach(), silent.float().mean().detach()
+
+
+#: The visual audit's flat cuts on the GR IIIx chart: window, top, left, side.
+FLAT_CUTS = {"grey_wall_2": (31, 128, 128, 128), "dark_card": (21, 64, 256, 128), "grey_wall": (22, 128, 256, 128)}
+
+
+@functools.cache
+def flat_chart():
+    """FLAT_CUTS' windows of the GR IIIx chart on the GPU: noisy frames (ISOs, windows, H, W), their clean
+    twins, the ISOs, the photo means, the colour and the exposure the visual audit developed it at."""
+    data = np.load(bench_raw.BENCH / "gr3x.npz")
+    picked = sorted({window for window, *_ in FLAT_CUTS.values()})
+    wb, matrix = (torch.from_numpy(data[name]) for name in ("wb", "matrix"))
+    clean = torch.from_numpy(data["frames"][0].astype(np.float32))
+    exposure = (0.108 / bench_raw.develop(clean, wb, matrix).median()).item()
+    on_gpu = lambda array: torch.from_numpy(array[:, picked].astype(np.float32)).cuda()
+    windows = {window: at for at, window in enumerate(picked)}
+    return (
+        on_gpu(data["frames"][1:]),
+        on_gpu(data["twins"]),
+        data["isos"].tolist(),
+        data["means"].tolist(),
+        wb.cuda(),
+        matrix.cuda(),
+        exposure,
+        windows,
+    )
+
+
+@torch.no_grad()
+def audit(clean_up, isos=(12800, 25600)):
+    """How a model fares on the GR IIIx chart's flats, developed as the visual audit develops them:
+    crop_swap, quality.crop_swap_ratio of each flat cut, its grain in its 512 px window over its grain
+    in a 256 px crop, by ISO; and chart_leak_rho, quality.leak_rho over the silent windows of those
+    cuts' windows, both ISOs together. Nothing when the chart is not on disk."""
+    if not (bench_raw.BENCH / "gr3x.npz").exists():
+        return {}
+    frames, twins, chart_isos, means, wb, matrix, exposure, windows = flat_chart()
+    shown = lambda result: (bench_raw.develop(result, wb, matrix) * exposure).clamp(0, 1) ** (1 / 2.2)
+    found, leaks = {}, []
+    for iso in isos:
+        k = chart_isos.index(iso)
+        run = lambda mosaic: shown(clean_up(mosaic, means[k]))
+        for name, (window, *box) in FLAT_CUTS.items():
+            at = windows[window]
+            frame = frames[k][at : at + 1]
+            found[f"crop_swap_{name}_{iso}"] = round(quality.crop_swap_ratio(run, frame, box), 3)
+            rho, silent = quality.leak_windows(run(frame), shown(twins[k][at : at + 1]), shown(frame))
+            leaks.append(rho[silent])
+    return found | {"chart_leak_rho": round(torch.cat(leaks).mean().item(), 4)}
+
+
 @torch.no_grad()
 def validate(model, val):
-    """Mean PSNR on the toned mosaic, over every held-out real noisy frame's first four crops."""
+    """Mean PSNR on the toned mosaic, over every held-out real noisy frame's first four crops, and the
+    mean leak rho over their silent windows (quality.leak_windows)."""
     model.eval()
-    scores = []
+    scores, leaks = [], []
     for scene in val:
         stack = np.load(PAIRS / f"{scene}.npy", mmap_mode="r")
         twins = stack.shape[0] // 2
@@ -1632,8 +1738,11 @@ def validate(model, val):
                 out = bench_raw.mosaiced(made(model, model(fed(model, noisy * g)).float()))
             error = ((tone(out).clamp(0, 1) - tone(clean * g).clamp(0, 1)) ** 2).mean(dim=(1, 2))
             scores += (-10 * torch.log10(error)).tolist()
+            rho, silent = quality.leak_windows(pack(out), pack(clean * g), pack(noisy * g))
+            leaks.append(rho[silent])
     model.train()
-    return float(np.mean(scores))
+    leaks = torch.cat(leaks)
+    return float(np.mean(scores)), leaks.mean().item() if len(leaks) else float("nan")
 
 
 def term_gradients(terms, model):
@@ -1677,6 +1786,8 @@ def main(args):
             "--merged merges the joint crops' frames outside the network, for a --joint run without --burst"
         )
     model = network(args.width, bool(args.joint), args.burst, args.apart, bool(args.merged), args.physics_cond)
+    if args.local_sca:
+        localised(model, args.local_sca)
     model = model.cuda().to(memory_format=torch.channels_last)
     if args.init:
         state = torch.load(args.init, map_location="cpu")
@@ -1751,6 +1862,7 @@ def main(args):
     val = scenes("val", args.scenes)
     log = (out / "log.jsonl").open("a")
     running, judging = torch.zeros((), device="cuda"), torch.zeros((), device="cuda")
+    leaking = torch.zeros(3, device="cuda")
     left_out = frozenset(json.loads(pathlib.Path(args.held).read_text())) if args.held else ()
 
     def training(*folder):
@@ -1923,6 +2035,10 @@ def main(args):
         else:
             loss = loss_of(bench_raw.mosaiced(picture), clean)
         terms = {"native": loss}
+        if args.leak_loss and synthetic.any():
+            penalty, rho, silent = leak_penalty(bench_raw.mosaiced(picture), clean, noisy, synthetic.view(-1))
+            terms["leak"] = args.leak_loss * penalty
+            leaking += torch.stack([rho, silent, torch.ones_like(rho)])
         if teacher:
             terms["native_teacher"] = args.distil * picture_loss(picture, taught(teacher, noisy))
         if args.joint:
@@ -1954,6 +2070,10 @@ def main(args):
                 noisy, told = at_white(noisy, g), None
             picture = cleaned(noisy, told, known, metadata)
             terms["rgb"] = picture_loss(picture, truth)
+            if args.leak_loss:
+                penalty, rho, silent = leak_penalty(bench_raw.mosaiced(picture), bench_raw.mosaiced(truth), noisy)
+                terms["leak_rgb"] = args.leak_loss * penalty
+                leaking += torch.stack([rho, silent, torch.ones_like(rho)])
             if teacher and args.burst == 1 and not args.merged:
                 terms["rgb_teacher"] = args.distil * picture_loss(picture, taught(teacher, noisy))
             if args.textured:
@@ -1999,10 +2119,12 @@ def main(args):
             seen, seen_aligned, seen_shot, seen_fixed = bench_raw.scores(bench_raw.as_mosaic(clean_up), "seen")
             mean_psnr = lambda by_iso: mean_of(by_iso, 0, 3)
             mean_lpips = lambda by_iso: mean_of(by_iso, 1, 4)
+            val_psnr, val_leak = validate(average.module, val) if val else (float("nan"), float("nan"))
             line = {
                 "step": step,
                 "loss": round(running.item() / interval, 5),
-                "val_psnr": round(validate(average.module, val), 3) if val else float("nan"),
+                "val_psnr": round(val_psnr, 3),
+                "leak_rho": round(val_leak, 4),
                 "gr3_psnr": mean_psnr(bench),
                 "gr3_by_iso": [round(psnr, 3) for psnr, _ in bench.values()],
                 "seen_psnr": mean_psnr(seen),
@@ -2020,6 +2142,10 @@ def main(args):
                 "scenes": len(train),
                 "time": round(time.time()),
             }
+            if args.leak_loss:
+                rho, silent = (leaking[:2] / leaking[2].clamp_min(1)).tolist()
+                line |= {"train_leak_rho": round(rho, 4), "train_leak_silent": round(silent, 4)}
+            line |= audit(clean_up)
             lit = bright(clean_up)
             line |= {"bright_flats": [round(error, 4) for error in lit["flats"]]}
             line |= {"bright_tiles": round(lit["tiles"], 4)} if "tiles" in lit else {}
@@ -2063,6 +2189,7 @@ def main(args):
             log.write(json.dumps(line) + "\n")
             log.flush()
             clipped.zero_()
+            leaking.zero_()
             interval = 0
             running.zero_()
             judging.zero_()
@@ -2094,7 +2221,21 @@ if __name__ == "__main__":
         "--physics-cond", action="store_true", help="condition a joint single-frame model on noisy RGGB physics maps"
     )
     parser.add_argument(
-        "--accelerator", action="store_true", help="draw 35% of synthetic scenes from the fitted INBI cooking model"
+        "--accelerator", action="store_true", help="draw 35%% of synthetic scenes from the fitted INBI cooking model"
+    )
+    parser.add_argument(
+        "--local-sca",
+        type=int,
+        default=0,
+        metavar="K",
+        help="every block's attention from the mean over the K x K cells round each cell, in training and after",
+    )
+    parser.add_argument(
+        "--leak-loss",
+        type=float,
+        default=0,
+        metavar="LAMBDA",
+        help="weight of relu(leak rho) squared where the truth is silent, on crops under laid-over noise",
     )
     parser.add_argument(
         "--exp-mix",
