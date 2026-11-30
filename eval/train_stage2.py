@@ -19,6 +19,7 @@ from tex_detailer import TexDetailerV2, features
 
 START = {"spectrum": 1.0, "energy": 2.0, "silence": 4.0, "leak": 0.5, "dists": 0.1, "direction": 0.05}
 BUDGET = {"spectrum": 1.0, "energy": 0.5, "silence": 1.0, "leak": 0.5, "dists": 0.3, "direction": 0.2}
+CAPS = {"spectrum": 2.0, "energy": 4.0, "silence": 6.0, "leak": 5.0, "dists": 2.0, "direction": 0.5}
 
 
 def pooled(x):
@@ -41,10 +42,13 @@ def zones(missing, noise_power, truth, ink):
     power = pooled(missing.square())
     floor = torch.minimum(power.flatten(1).quantile(0.15, dim=1)[:, None, None, None] * 1.5, 0.08 * noise_power)
     d = (power - floor).clamp_min(0).sqrt() * 16 / rms(noise_power)
-    hard = quality.roughness(truth)[2] > quality.STEP
+    hard_edge = quality.roughness(truth)[2] > quality.STEP
+    ok = F.avg_pool2d(hard_edge.float(), 16) < 0.10
     if ink is not None:
-        hard[: len(ink)] |= F.max_pool2d(ink, raw.CLEAR, 1, raw.CLEAR // 2) >= raw.INK
-    return ((d - 1) * 2).clamp(0, 1) * (F.max_pool2d(hard.float(), 16) == 0)
+        ink_mask = torch.zeros_like(hard_edge)
+        ink_mask[: len(ink)] = F.max_pool2d(ink, raw.CLEAR, 1, raw.CLEAR // 2) >= raw.INK
+        ok = ok & (F.max_pool2d(ink_mask.float(), 16) == 0)
+    return ((d - 1) * 2).clamp(0, 1) * ok.float()
 
 
 def log_psd(luma):
@@ -98,10 +102,13 @@ def head_norms(terms, model):
     }
 
 
-def calibrate(norms):
+def calibrate(norms, caps=None):
     if any(not math.isfinite(x) or x <= 0 for x in norms.values()):
         raise ValueError("step-300 minibatch needs finite, nonzero head gradients for every loss")
-    return {k: budget * norms["spectrum"] / norms[k] for k, budget in BUDGET.items()}
+    raw_w = {k: budget * norms["spectrum"] / norms[k] for k, budget in BUDGET.items()}
+    if caps is not None:
+        return {k: min(v, caps[k]) for k, v in raw_w.items()}
+    return raw_w
 
 
 def record(path, row):
@@ -169,7 +176,7 @@ def main(args):
                 break
         if norms is not None:
             if step == 300:
-                weights = calibrate(norms)
+                weights = calibrate(norms, caps=CAPS)
             record(
                 args.out / "gradients.jsonl",
                 {
@@ -197,8 +204,16 @@ def main(args):
             )
         if step % 1000 == 0 or step == args.steps:
             with torch.no_grad():
-                _, checked = losses(average(inputs, x0, 1.0), x0, truth, noisy, ink, metric, latent)
-                metrics = {k: v.item() for k, v in checked.items()}
+                agg = {}
+                for _ in range(8):
+                    ct, cn, cl, ci, cc, cu = crops.draw(args.batch)
+                    cx0 = torch.cat([clean_up(tile, tile.mean().clamp_min(1e-8).item()) for tile in cn.split(1)])
+                    cz = torch.randn_like(raw.pack(cn))
+                    cin = features(cx0, cn, cc, cu, cz, jitter=False)
+                    _, ch = losses(average(cin, cx0, 1.0), cx0, ct, cn, ci, metric, cl)
+                    for k, v in ch.items():
+                        agg[k] = agg.get(k, 0.0) + v.item() / 8.0
+                metrics = agg
                 rows = chart(base, average)
             stop = step in (1000, 3000) and killed(step, metrics, rows)
             record(args.out / "checks.jsonl", {"step": step, "metrics": metrics, "chart": rows, "killed": stop})
