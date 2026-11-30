@@ -292,13 +292,18 @@ def test_crop_flat_mask_and_tuple(monkeypatch):
     data.pages = None
     frames = torch.randn(8, 1, 192, 192)
     data.big = SimpleNamespace(batch=lambda n, device: (frames,))
-    monkeypatch.setattr(train_raw, "lettered", lambda truth, pages: (truth, torch.ones_like(truth[:, :1]), None))
-    data.example = lambda rgb, kind: (vr.mosaic(rgb), vr.mosaic(rgb), None, None)
+    def fake_lettered(truth, pages):
+        mask = torch.zeros_like(truth[:, :1])
+        mask[..., :16, :16] = 1.0
+        return truth, mask, None
+
+    monkeypatch.setattr(train_raw, "lettered", fake_lettered)
+    data.example = lambda rgb, kind, cap=None: (vr.mosaic(rgb), vr.mosaic(rgb), None, None)
     truth, noisy, latent, ink, cameras, nulls, flat = data.draw(8)
     assert truth.shape[:2] == (8, 3)
     assert flat.shape == truth[:, :1].shape and noisy.shape == latent.shape == flat[:, 0].shape
     assert len(cameras) == len(nulls) == 8
-    assert ink.size(0) in (4, 5)
+    assert (ink.amax((-3, -2, -1)) > 0).sum().item() in (4, 5)
     bounds = flat.flatten(1)
     assert (bounds.min(1).values == 1).any() and (bounds.max(1).values == 0).any()
     assert ((bounds > 0) & (bounds < 1)).any()

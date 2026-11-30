@@ -208,11 +208,10 @@ def batch(crops, n, clean_up, jitter, **draw_options):
 
 @torch.no_grad()
 def crop_checks(crops, clean_up, evidence):
-    flats = {kind: [] for kind in ("table", "accelerator", "bank")}
+    flats = {kind: [] for kind in ("table", "accelerator")}
     opened = count = 0.0
-    # Stratify the 32 examples so that the rare bank/whole-flat combination is measured.
-    # Counts by surface (whole flat, soft boundary, original) approximate the training mix.
-    counts = {"table": (2, 4, 11), "accelerator": (2, 3, 6), "bank": (1, 1, 2)}
+    # Stratify 32 examples across the active simulator mix (bank dropped after P3 failure).
+    counts = {"table": (4, 6, 10), "accelerator": (4, 4, 4)}
     cases = [
         (k, surface)
         for k, sizes in counts.items()

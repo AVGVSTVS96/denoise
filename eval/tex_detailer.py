@@ -21,7 +21,7 @@ LAGS = (
 BELLS = (8, 20)
 
 
-STEP, NEAR, FRAME, EVIDENCE = 0.06, 17, 5, 6.0
+STEP, NEAR, FRAME, EVIDENCE = 0.18, 9, 5, 6.5
 
 
 def framed(mask):

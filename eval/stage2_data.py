@@ -69,13 +69,10 @@ class CrispCrops:
         corr, null = self.null_cache[key]
         return vr.Noise(row["shot"][0], row["read"][0].square(), corr), null
 
-    def example(self, picture, kind=None):
+    def example(self, picture, kind=None, cap=None):
         device = picture.device
         if kind is None:
-            if self.rng.random() < 0.35:
-                kind = "accelerator"
-            else:
-                kind = "bank" if self.rng.random() < raw.BANK_SHARE else "table"
+            kind = "accelerator" if self.rng.random() < 0.40 else "table"
         if kind == "accelerator":
             index = self.rng.randrange(len(self.trajectory))
             row = {k: v[index : index + 1] for k, v in self.accel.items()}
@@ -93,7 +90,11 @@ class CrispCrops:
         if self.scene_null and kind != "bank":
             field = vr.unpack(F.avg_pool2d(vr.pack(latent), 33, 1, 16, count_include_pad=False))
             reference = self.simulate(field, kind, index, row, clean=True)
-            residual = self.simulate(field, kind, index, row) - reference
+            drawn = self.simulate(field, kind, index, row)
+            if cap is not None:
+                drawn = torch.minimum(drawn, cap)
+                reference = torch.minimum(reference, cap)
+            residual = drawn - reference
             unit = camera.whitener(vr.pack(reference))(vr.pack(residual))
             null = fit_null(vr.unpack(unit))
         if kind == "accelerator":
@@ -122,14 +123,26 @@ class CrispCrops:
     def draw(self, n, *, kind=None, surface=None):
         truth = bench_raw.full_colour(self.big.batch(n, self.device)[0][:, 0], 2)
         truth, flat = self.flatten(truth, surface)
-        printed = int(n * 0.5 + self.rng.random())
+        whole_flat = flat.amin((-2, -1)).squeeze(1) == 1
+        printed = int(n * 0.5 + self.rng.random()) if not whole_flat.all() else 0
         ink = None
         if printed:
-            laid, ink, _ = raw.lettered(truth[:printed], self.pages)
-            truth = torch.cat([laid, truth[printed:]])
-        gain = raw.gains(bench_raw.mosaiced(truth), 0.25)
+            # Keep whole-flat examples unprinted so flat_gate / flat_rms measure pure flats;
+            # soft-boundary crops still place printed text on plain paper.
+            eligible = (~whole_flat).nonzero(as_tuple=False).flatten()[:printed]
+            if len(eligible):
+                laid, stamped, _ = raw.lettered(truth[eligible], self.pages)
+                truth = truth.clone()
+                truth[eligible] = laid
+                ink = truth.new_zeros(n, 1, truth.size(-2), truth.size(-1))
+                ink[eligible] = stamped
+                ink_pad = F.max_pool2d(ink, 65, 1, 32) >= raw.INK
+                flat = flat * (~ink_pad).float()
+        gain = raw.gains(bench_raw.mosaiced(truth), 0.25).clamp_max(4.0)
         truth = truth * gain[:, None]
-        noisy, latent, cameras, nulls = zip(*(self.example(t, kind) for t in truth.split(1)))
+        noisy, latent, cameras, nulls = zip(
+            *(self.example(t, kind, cap=g) for t, g in zip(truth.split(1), gain.split(1), strict=True))
+        )
         return (
             truth,
             torch.minimum(torch.cat(noisy), gain),
