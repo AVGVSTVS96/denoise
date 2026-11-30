@@ -69,10 +69,11 @@ def blur(x, sigma):
     bell = torch.exp(-(taps**2) / (2 * sigma**2))
     bell = bell / bell.sum()
     shape = x.shape
-    flat = x.reshape(-1, 1, *shape[-2:])
-    flat = F.pad(flat, (reach,) * 4, mode="reflect")
-    flat = F.conv2d(F.conv2d(flat, bell.view(1, 1, 1, -1)), bell.view(1, 1, -1, 1))
-    return flat.reshape(shape)
+    h, w = shape[-2:]
+    flat = F.pad(x.reshape(-1, 1, h, w), (reach,) * 4, mode="reflect")
+    across = sum(weight * flat[..., :, k : k + w] for k, weight in enumerate(bell))
+    down = sum(weight * across[..., k : k + h, :] for k, weight in enumerate(bell))
+    return down.reshape(shape)
 
 
 def highpass(x, sigma=BAND):
@@ -302,6 +303,35 @@ def fuse(
         "matched": matched.float().view(*grid, -1),
         "coefficients": coefficients.float().view(*grid, -1),
         "excess": excess.float().view(grid),
+    }
+
+
+def split(y, x0, noise, seed=0):
+    """A noisy mosaic y (H, W) as two halves whose noise is independent (fable-stage2 §2.1): z drawn as
+    the camera's noise at the level of a first-pass picture x0 (3, H, W), y_a = y + z proposes and
+    y_b = y - z verifies. Each half holds twice the noise variance, the Noise returned third."""
+    z = correlated_noise(mosaic(x0.float()).clamp_min(0), noise, torch.Generator().manual_seed(seed))
+    return y + z.to(y), y - z.to(y), Noise(noise.shot * 2, noise.read * 2, noise.correlation)
+
+
+def fuse_twofold(halves, x0, a, b, **options):
+    """fuse() both ways over split(): a = (x0_a, proposals_a) made from y_a alone is verified against
+    y_b, and b from y_b against y_a. Each level's change over its half's picture is averaged onto x0,
+    the picture of the whole frame. t is the two folds' held-out t added over root 2, Normal(0, 1)
+    where nothing is there; gate averages how much natural adds in each."""
+    y_a, y_b, doubled = halves
+    folds = (fuse(y_b, *a, doubled, **options), fuse(y_a, *b, doubled, **options))
+    starts = (a[0].float(), b[0].float())
+    levels = {
+        name: x0.float() + sum(fold["levels"][name] - start for fold, start in zip(folds, starts)) / 2
+        for name in folds[0]["levels"]
+    }
+    return {
+        "levels": levels,
+        "t": (folds[0]["t"] + folds[1]["t"]) / 2**0.5,
+        "gate": (folds[0]["gate"] + folds[1]["gate"]) / 2,
+        "windows_t": (folds[0]["windows_t"] + folds[1]["windows_t"]) / 2**0.5,
+        "folds": folds,
     }
 
 
