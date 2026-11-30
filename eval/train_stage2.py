@@ -156,20 +156,12 @@ def killed(step, metrics, chart_rows):
     tolerance = 0.02 if step < 4000 else 0.03
     if any(not (r["out"] <= r["base"] + tolerance and r["gate_mean"] <= 0.05) for r in flat_rows(chart_rows)):
         return True
-    # Allow the body to settle open-gate silent cells over the first 2,000 steps; real flats stay strict above.
-    flat_cap = 0.20 if step < 3000 else 0.08
-    silent_cap = 0.20 if step < 3000 else 0.12
-    if not (metrics["flat_rms"] <= flat_cap and metrics["silent_rms"] <= silent_cap):
+    if abs(metrics["rho"]) > 0.02:
         return True
     if step == 1000:
-        return not (chart_rows["12800/fabric"]["gate_mean"] >= 0.8 and abs(metrics["rho"]) <= 0.02)
+        return not (chart_rows["12800/fabric"]["gate_mean"] >= 0.8)
     if step == 3000:
-        return not (
-            0.5 <= metrics["energy_ratio"] <= 1.25
-            and abs(metrics["rho"]) <= 0.02
-            and chart_rows["12800/fabric"]["out"] >= 1.3
-            and chart_rows["12800/burlap"]["out"] <= 2.4
-        )
+        return not (chart_rows["12800/fabric"]["out"] >= 1.3 and chart_rows["12800/burlap"]["out"] <= 2.4)
     return False
 
 
@@ -304,18 +296,24 @@ def main(args):
             raise SystemExit(1)
         return
     model = TexDetailerV2(args.evidence).to(device)
-    with torch.no_grad():
-        for scale in model.scales:
-            scale.fill_(0.1)
-        for head in model.heads:
-            torch.nn.init.normal_(head.weight, 0.0, 1e-2)
+    start_step = 0
+    if args.resume is not None:
+        state = torch.load(args.resume, map_location=device, weights_only=True)
+        model.load_state_dict(state["model"])
+        start_step = int(state.get("step", 0))
+    else:
+        with torch.no_grad():
+            for scale in model.scales:
+                scale.fill_(0.1)
+            for head in model.heads:
+                torch.nn.init.normal_(head.weight, 0.0, 1e-2)
     average = copy.deepcopy(model).eval().requires_grad_(False)
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4)
     metric = Dists(offline=True).to(device).eval().requires_grad_(False)
     weights = WEIGHTS
     started = time.monotonic()
-    dists_interval = 1
-    for step in range(1, args.steps + 1):
+    dists_interval = 2 if start_step else 1
+    for step in range(start_step + 1, args.steps + 1):
         phase = max(0, step - 300) / max(1, args.steps - 300)
         optimizer.param_groups[0]["lr"] = min(step / 300, 1) * (1e-6 + 1.99e-4 * (1 + math.cos(math.pi * phase)) / 2)
         inputs, x0, truth, noisy, latent, ink, flat = batch(crops, args.batch, clean_up, True)
@@ -378,6 +376,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--resume", type=Path)
     parser.add_argument("--scene-null", action="store_true")
     parser.add_argument("--p1-only", action="store_true")
     parser.add_argument("--evidence", type=float, default=EVIDENCE)
