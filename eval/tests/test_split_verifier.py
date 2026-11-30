@@ -7,13 +7,17 @@ import noise_acf
 import split_eval as se
 import verify_raw as vr
 
-torch.set_grad_enabled(False)
-
 NOISE = vr.Noise(torch.full((4,), 1e-4), torch.full((4,), 1e-5), torch.eye(4))
 CHART = types.SimpleNamespace(
     bilinear=lambda m: m[:, None].expand(-1, 3, -1, -1),
     shown=lambda camera: camera.clamp(0, 1) ** (1 / vr.GAMMA),
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def disable_gradients():
+    with torch.no_grad():
+        yield
 
 
 def grey(plane):
@@ -42,7 +46,9 @@ def frame(truth, window, seed, sigma=1.5, kind="REAL"):
     halves = vr.split(y, x0, NOISE, seed=seed + 1)
     x0_a, x0_b = base(halves[0]), base(halves[1])
     camera = [0.0] * (len(noise_acf.LAGS) + 1)
-    return se.Frames(kind, 12800, [window], y[None], truth[None], x0[None], [halves], x0_a[None], x0_b[None], NOISE, camera)
+    return se.Frames(
+        kind, 12800, [window], y[None], truth[None], x0[None], [halves], x0_a[None], x0_b[None], NOISE, camera
+    )
 
 
 def test_split_halves_are_independent_and_doubled():
@@ -74,7 +80,7 @@ def test_fuse_twofold_null_is_standard_normal():
     for seed in range(4):
         f = frame(torch.full((256, 256), 0.2), 31, seed)
         truth = grey(f.reference[0])
-        guess = lambda y: truth + 3 * vr.highpass(denoised(y), 1.0)
+        guess = lambda y, truth=truth: truth + 3 * vr.highpass(denoised(y), 1.0)
         y_a, y_b, _ = f.halves[0]
         fused = vr.fuse_twofold(f.halves[0], truth, (truth, guess(y_a)[None]), (truth, guess(y_b)[None]))
         split_t.append(fused["windows_t"].flatten())
@@ -175,7 +181,7 @@ def test_texture_null_is_calibrated():
 
 def test_arm_s_texture_is_shaped_by_evidence():
     flat = frame(torch.full((256, 256), 0.2), 31, 40, sigma=None)
-    g_flat, z_flat = se.texture_twofold(flat, 0, generator(41), **se.TEXTURE)
+    g_flat, _ = se.texture_twofold(flat, 0, generator(41), **se.TEXTURE)
     cloth = frame(woven(256, 256, 42), 18, 43, sigma=2.0)
     g, z = se.texture_twofold(cloth, 0, generator(44), **se.TEXTURE)
     assert g_flat.abs().mean() < 0.05 * g.abs().mean()

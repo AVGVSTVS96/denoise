@@ -13,13 +13,12 @@ import torch.nn.functional as F
 import bench_raw
 import quality
 import train_raw as raw
+import verify_raw as vr
 from dists_metric import Dists
 from stage2_chart import chart
-from tex_detailer import TexDetailerV2, features
+from tex_detailer import EVIDENCE, TexDetailerV2, evidence_gate, features, white_null
 
-START = {"gate_bce": 4.0, "spectrum": 1.0, "energy": 2.0, "silence": 10.0, "leak": 0.5, "dists": 0.1, "direction": 0.05}
-BUDGET = {"spectrum": 1.0, "energy": 0.5, "silence": 1.5, "leak": 0.5, "dists": 0.3, "direction": 0.2}
-CAPS = {"spectrum": 2.0, "energy": 4.0, "silence": 10.0, "leak": 5.0, "dists": 2.0, "direction": 0.5}
+WEIGHTS = {"spectrum": 1.0, "energy": 2.0, "silence": 10.0, "leak": 5.0, "dists": 2.0, "direction": 0.04}
 
 
 def pooled(x):
@@ -61,58 +60,75 @@ def log_psd(luma):
     return (smoothed[..., freq[:, None].square() + freq.square() > 0.1**2] + 1e-6).log()
 
 
-def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed):
+def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed, flat):
     # Demosaic the actual sensor noise separately to exclude demosaicing error on clean edges.
     noise_rgb = bench_raw.bilinear(noisy - (bench_raw.mosaiced(truth) if latent is None else latent))
     out, target, base, given = [(v + 1) * 0.5 for v in raw.developed(output, truth, x0, truth + noise_rgb)]
     luma, real, precise, noisy_luma = [quality.planes(v)[:, :1] for v in (out, target, base, given)]
     delta, missing, noise = fine(luma - precise), fine(real - precise), fine(noisy_luma - real)
     n2, a2, m2 = (pooled(v.square()) for v in (noise, delta, missing))
-    texture = zones(missing, n2, target, ink)
+    flat = pooled(flat)
+    texture = zones(missing, n2, target, ink) * (1 - flat)
+    gate = F.avg_pool2d(gate_packed.float(), 8)
+    weight = texture * gate
     silent = 1 - texture
-    mask = F.interpolate(texture, scale_factor=16, mode="nearest")
+    mask = F.interpolate(weight, scale_factor=16, mode="nearest")
     actual, wanted = (rms(pooled(fine(v).square())) for v in (luma, real))
     rho = pooled(delta * noise) / n2.clamp_min(1e-10)
     distance = (log_psd(luma) - log_psd(real)).abs().mean(-1)[:, None]
-    w32 = F.avg_pool2d(texture, 2, 1)
+    w32 = F.avg_pool2d(weight, 2, 1)
     terms = {
         "spectrum": masked(distance, w32),
-        "energy": masked((actual - wanted).abs(), texture),
+        "energy": masked((actual - wanted).abs(), weight),
         "silence": masked(pooled(delta.abs()), silent),
         "leak": rho.square().mean(),
-        "direction": masked(1 - pooled(delta * missing) / (rms(a2) * rms(m2)), texture),
+        "direction": masked(1 - pooled(delta * missing) / ((a2 + 0.05**2).sqrt() * rms(m2)), weight),
     }
-    gate_zone = F.avg_pool2d(gate_packed.float(), 8).clamp(1e-7, 1 - 1e-7)
-    terms["gate_bce"] = -(4 * texture * gate_zone.log() + silent * torch.log1p(-gate_zone)).mean()
     if metric is not None:
         terms["dists"] = metric(target + mask * (out - target), target).mean()
     metrics = {
-        "silent_rms": masked(a2, silent).sqrt(),
-        "energy_ratio": masked(actual, texture) / masked(wanted, texture).clamp_min(1e-10),
-        "rho": rho.mean(),
+        "flat_gate_sum": (gate * flat).sum(),
+        "flat_power": (a2 * flat).sum(),
+        "flat_count": flat.sum(),
+        "open_silent_power": (a2 * silent * gate).sum(),
+        "open_silent_count": (silent * gate).sum(),
+        "silent_power": (a2 * silent).sum(),
+        "texture_open_sum": weight.sum(),
+        "actual_sum": (actual * weight).sum(),
+        "wanted_sum": (wanted * weight).sum(),
+        "rho_sum": rho.sum(),
+        "cells": rho.numel(),
         "silent_count": silent.sum(),
         "texture_count": texture.sum(),
     }
     return terms, metrics
 
 
-def head_norms(terms, model):
-    def parameters(key):
-        return tuple((model.gate_logit if key == "gate_bce" else model.heads).parameters())
+def summarize(s):
+    def ratio(num, den):
+        return s[num] / max(s[den], 1e-10)
 
     return {
-        k: torch.stack([g.norm() for g in torch.autograd.grad(term, parameters(k), retain_graph=True)]).norm().item()
-        for k, term in terms.items()
+        "flat_gate": ratio("flat_gate_sum", "flat_count"),
+        "flat_rms": math.sqrt(ratio("flat_power", "flat_count")),
+        "open_silent_rms": math.sqrt(ratio("open_silent_power", "open_silent_count")),
+        "texture_open": ratio("texture_open_sum", "texture_count"),
+        "energy_ratio": ratio("actual_sum", "wanted_sum"),
+        "silent_rms": math.sqrt(ratio("silent_power", "silent_count")),
+        "rho": ratio("rho_sum", "cells"),
+        "silent_count": s["silent_count"],
+        "texture_count": s["texture_count"],
+        "flat_count": s["flat_count"],
     }
 
 
-def calibrate(norms, caps=None):
-    if any(not math.isfinite(norms[k]) or norms[k] <= 0 for k in BUDGET):
-        raise ValueError("step-300 minibatch needs finite, nonzero head gradients for every calibrated loss")
-    raw_w = {k: budget * norms["spectrum"] / norms[k] for k, budget in BUDGET.items()}
-    if caps is not None:
-        raw_w = {k: min(v, caps[k]) for k, v in raw_w.items()}
-    return raw_w | {"gate_bce": START["gate_bce"]}
+def head_norms(terms, model):
+    return {
+        k: torch.stack([g.norm() for g in torch.autograd.grad(term, model.heads.parameters(), retain_graph=True)])
+        .norm()
+        .item()
+        for k, term in terms.items()
+    }
 
 
 def record(path, row):
@@ -122,72 +138,188 @@ def record(path, row):
 
 def snapshot(path, average, step, weights):
     temp = path.with_suffix(".tmp")
-    torch.save({"model": average.state_dict(), "step": step, "weights": weights}, temp)
+    torch.save({"model": average.state_dict(), "step": step, "weights": weights, "evidence": average.evidence}, temp)
     temp.replace(path)
 
 
-def gate_means(rows):
-    flats = [v["gate_mean"] for k, v in rows.items() if not k.endswith("/fabric")]
-    return {"gate_flat_mean": sum(flats) / len(flats), "gate_fabric_mean": rows["12800/fabric"]["gate_mean"]}
+def flat_rows(rows):
+    return [rows[f"{iso}/{name}"] for iso in (12800, 25600) for name in raw.FLAT_CUTS]
 
 
 def killed(step, metrics, chart_rows):
+    if step % 1000:
+        return False
+    tolerance = 0.02 if step < 4000 else 0.03
+    if any(not (r["out"] <= r["base"] + tolerance and r["gate_mean"] <= 0.05) for r in flat_rows(chart_rows)):
+        return True
+    if not (metrics["flat_rms"] <= 0.02 and metrics["silent_rms"] <= (0.05 if step == 1000 else 0.08)):
+        return True
     if step == 1000:
-        return not (metrics["silent_count"] > 0 and metrics["silent_rms"] <= 0.05) or any(
-            not (v["out"] <= v["base"] + 0.02) for k, v in chart_rows.items() if not k.endswith("fabric")
+        return not (chart_rows["12800/fabric"]["gate_mean"] >= 0.8 and metrics["flat_gate"] <= 0.05)
+    if step == 3000:
+        return not (
+            0.6 <= metrics["energy_ratio"] <= 1.15
+            and abs(metrics["rho"]) <= 0.02
+            and chart_rows["12800/fabric"]["out"] >= 1.3
+            and chart_rows["12800/burlap"]["out"] <= 2.4
         )
-    return not (0.6 <= metrics["energy_ratio"] <= 1.15 and abs(metrics["rho"]) <= 0.02) or not (
-        chart_rows["12800/fabric"]["out"] >= 1.3
+    return False
+
+
+@torch.no_grad()
+def white_check(seed=41):
+    u = torch.randn(1, 512, 512, generator=torch.Generator().manual_seed(seed))
+    base = u.new_zeros(1, 3, 512, 512)
+    camera = vr.Noise.from_row({"shot": 0.0, "read": 1.0})
+    planes = features(base, u, [camera], [white_null(u)], u.new_zeros(1, 4, 256, 256), u.new_ones(1, 1, 1, 1))
+    energy = planes[:, 58:98].square().mean(1)
+    z20, _ = evidence_gate(planes)
+    hits = z20 > 6
+    tail = hits.float().mean().item()
+    avg = energy.mean().item()
+    return {
+        "energy_mean": avg,
+        "tail_share": tail,
+        "tail_cells": hits.sum().item(),
+        "border_tail_cells": (hits.sum() - hits[..., 15:-15, 15:-15].sum()).item(),
+        "cells": hits.numel(),
+        "pass": 0.95 <= avg <= 1.05 and tail <= 1e-3,
+    }
+
+
+def chart_pass(rows):
+    return all(r["z20_mean"] <= 2.5 and r["gate_mean"] <= 0.03 for r in flat_rows(rows)) and all(
+        rows[f"12800/{name}"]["gate_mean"] >= 0.8 for name in ("fabric", "damask", "burlap")
     )
+
+
+@torch.no_grad()
+def batch(crops, n, clean_up, jitter, **draw_options):
+    truth, noisy, latent, ink, cameras, nulls, flat = crops.draw(n, **draw_options)
+    means = noisy.mean((-2, -1)).clamp_min(1e-8)
+    x0 = torch.cat([clean_up(tile, mean.item()) for tile, mean in zip(noisy.split(1), means, strict=True)])
+    gains = (raw.LEVEL / means).clamp(1, 64).view(-1, 1, 1, 1)
+    planes = features(x0, noisy, cameras, nulls, torch.randn_like(raw.pack(noisy)), gains, jitter=jitter)
+    return planes, x0, truth, noisy, latent, ink, flat
+
+
+@torch.no_grad()
+def crop_checks(crops, clean_up, evidence):
+    flats = {kind: [] for kind in ("table", "accelerator", "bank")}
+    opened = count = 0.0
+    # Stratify the 32 examples so that the rare bank/whole-flat combination is measured.
+    # Counts by surface (whole flat, soft boundary, original) approximate the training mix.
+    counts = {"table": (2, 4, 11), "accelerator": (2, 3, 6), "bank": (1, 1, 2)}
+    cases = [
+        (k, surface)
+        for k, sizes in counts.items()
+        for surface, n in zip(("flat", "boundary", "original"), sizes, strict=True)
+        for _ in range(n)
+    ]
+    crops.rng.shuffle(cases)
+    for kind, surface in cases:
+        planes, x0, truth, noisy, latent, ink, flat = batch(crops, 1, clean_up, True, kind=kind, surface=surface)
+        _, gate = evidence_gate(planes, evidence)
+        if flat.min().item() == 1:
+            flats[kind].append(gate.mean().item())
+        _, stats = losses(x0, x0, truth, noisy, ink, None, latent, gate_packed=gate, flat=flat)
+        opened += stats["texture_open_sum"].item()
+        count += stats["texture_count"].item()
+    means = {k: sum(v) / len(v) if v else None for k, v in flats.items()}
+    p3 = {
+        "flat_gate": means,
+        "whole_flat_count": {k: len(v) for k, v in flats.items()},
+        "pass": all(v is not None and v <= 0.05 for v in means.values()),
+    }
+    texture_open = opened / count if count else 0.0
+    return p3, {"texture_open": texture_open, "low_texture_open": texture_open < 0.2, "pass": True}
+
+
+@torch.no_grad()
+def check_models(log, step, model, average, base, crops, batch_size, clean_up):
+    models = {"live": model, "average": average}
+    totals = {name: {} for name in models}
+    for _ in range(8):
+        cin, cx0, ct, cn, cl, ci, cf = batch(crops, batch_size, clean_up, False)
+        for name, candidate in models.items():
+            output, gate = candidate.forward_with_gate(cin, cx0, 1.0)
+            _, stats = losses(output, cx0, ct, cn, ci, None, cl, gate_packed=gate, flat=cf)
+            for k, v in stats.items():
+                totals[name][k] = totals[name].get(k, 0.0) + float(v)
+    stop = False
+    for name, candidate in models.items():
+        metrics = summarize(totals[name])
+        rows = chart(base, candidate)
+        failed = killed(step, metrics, rows)
+        record(log, {"step": step, "model": name, "metrics": metrics, "chart": rows, "killed": failed})
+        stop |= failed
+    return stop
 
 
 def main(args):
     torch.manual_seed(args.seed)
     args.out.mkdir(parents=True, exist_ok=True)
+    log = args.out / "preflight.jsonl"
+    p1 = white_check(args.seed)
+    record(log, {"P1": p1, "seed": args.seed})
+    if args.p1_only or not p1["pass"]:
+        status = "PASS" if p1["pass"] else "FAIL"
+        record(log, {"summary": status, "through": "P1"})
+        print(status, p1)
+        if not p1["pass"]:
+            raise SystemExit(1)
+        return
+    if args.base is None:
+        raise ValueError("--base is required for P2 and training")
     settings = json.loads(args.base.with_name("run.json").read_text())
     if settings.get("local_sca") != 33 or not settings.get("physics_cond"):
         raise ValueError("Stage 2 requires a physics-conditioned LocalMean(33) base")
-    base = raw.trained(args.base, "cpu").requires_grad_(False)
-    rows = chart(base)
-    record(args.out / "preflight.jsonl", {"base": str(args.base), "flats": rows})
-    if not all(v["rms_plane_mean"] <= 1.0 and v["p90_abs_plane_mean"] <= 1.25 for v in rows.values()):
-        raise SystemExit("statistics-plane preflight failed; inspect preflight.jsonl")
-    if args.preflight:
-        return
     from stage2_data import CrispCrops
 
     device = args.device
-    clean_up = raw.cleaner(base.to(device))
-    model = TexDetailerV2().to(device)
+    base = raw.trained(args.base, device).requires_grad_(False)
+    rows = chart(base, evidence=args.evidence)
+    p2 = chart_pass(rows)
+    record(log, {"P2": {"chart": rows, "pass": p2}, "evidence": args.evidence})
+    if not p2:
+        record(log, {"summary": "FAIL", "through": "P2"})
+        raise SystemExit("P2 failed; inspect preflight.jsonl")
+    clean_up = raw.cleaner(base)
+    crops = CrispCrops(args.seed, device, scene_null=args.scene_null)
+    if args.preflight:
+        p3, p4 = crop_checks(crops, clean_up, args.evidence)
+        status = "PASS" if p3["pass"] else "FAIL"
+        record(log, {"P3": p3, "P4": p4, "scene_null": args.scene_null, "summary": status})
+        print(status, p3, p4)
+        if not p3["pass"]:
+            raise SystemExit(1)
+        return
+    model = TexDetailerV2(args.evidence).to(device)
     average = copy.deepcopy(model).eval().requires_grad_(False)
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4)
     metric = Dists(offline=True).to(device).eval().requires_grad_(False)
-    crops = CrispCrops(args.seed, device)
-    weights = START.copy()
+    weights = WEIGHTS
     started = time.monotonic()
     dists_interval = 1
     for step in range(1, args.steps + 1):
         phase = max(0, step - 300) / max(1, args.steps - 300)
         optimizer.param_groups[0]["lr"] = min(step / 300, 1) * (1e-6 + 1.99e-4 * (1 + math.cos(math.pi * phase)) / 2)
-        # A crop containing only hard edges or print cannot calibrate the texture terms.
-        for _ in range(8 if step == 300 else 1):
-            with torch.no_grad():
-                truth, noisy, latent, ink, cameras, nulls = crops.draw(args.batch)
-                x0 = torch.cat([clean_up(tile, tile.mean().clamp_min(1e-8).item()) for tile in noisy.split(1)])
-                z = torch.randn_like(raw.pack(noisy))
-                inputs = features(x0, noisy, cameras, nulls, z, jitter=True)
-            with torch.autocast(device, torch.bfloat16):
-                output, gate = model.forward_with_gate(inputs, x0, 1.0)
-            use_dists = step % dists_interval == 0
-            terms, _metrics = losses(
-                output, x0, truth, noisy, ink, metric if use_dists else None, latent, gate_packed=gate
-            )
-            norms = head_norms(terms, model) if step % 100 == 0 else None
-            if step != 300 or all(math.isfinite(norms[k]) and norms[k] > 0 for k in BUDGET):
-                break
-        if norms is not None:
-            if step == 300:
-                weights = calibrate(norms, caps=CAPS)
+        inputs, x0, truth, noisy, latent, ink, flat = batch(crops, args.batch, clean_up, True)
+        with torch.autocast(device, torch.bfloat16):
+            output, gate = model.forward_with_gate(inputs, x0, 1.0)
+        terms, _ = losses(
+            output,
+            x0,
+            truth,
+            noisy,
+            ink,
+            metric if step % dists_interval == 0 else None,
+            latent,
+            gate_packed=gate,
+            flat=flat,
+        )
+        if step % 100 == 0:
+            norms = head_norms(terms, model)
             record(
                 args.out / "gradients.jsonl",
                 {
@@ -203,7 +335,9 @@ def main(args):
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
         with torch.no_grad():
-            torch._foreach_lerp_(list(average.parameters()), list(model.parameters()), 0.001)
+            torch._foreach_lerp_(
+                list(average.parameters()), list(model.parameters()), 1 - min(0.999, (1 + step) / (10 + step))
+            )
         if step == 100:
             if device == "cuda":
                 torch.cuda.synchronize()
@@ -216,29 +350,11 @@ def main(args):
                     "step": step,
                     "seconds_per_step": seconds_per_step,
                     "dists_interval": dists_interval,
-                    **gate_means(rows),
                     "chart": rows,
                 },
             )
         if step % 1000 == 0 or step == args.steps:
-            with torch.no_grad():
-                agg = {}
-                for _ in range(8):
-                    ct, cn, cl, ci, cc, cu = crops.draw(args.batch)
-                    cx0 = torch.cat([clean_up(tile, tile.mean().clamp_min(1e-8).item()) for tile in cn.split(1)])
-                    cz = torch.randn_like(raw.pack(cn))
-                    cin = features(cx0, cn, cc, cu, cz, jitter=False)
-                    output, gate = average.forward_with_gate(cin, cx0, 1.0)
-                    _, ch = losses(output, cx0, ct, cn, ci, metric, cl, gate_packed=gate)
-                    for k, v in ch.items():
-                        agg[k] = agg.get(k, 0.0) + v.item() / 8.0
-                metrics = agg
-                rows = chart(base, average)
-            stop = step in (1000, 3000) and killed(step, metrics, rows)
-            record(
-                args.out / "checks.jsonl",
-                {"step": step, "metrics": metrics, "chart": rows, **gate_means(rows), "killed": stop},
-            )
+            stop = check_models(args.out / "checks.jsonl", step, model, average, base, crops, args.batch, clean_up)
             snapshot(args.out / f"ema-{(step // 1000) % 3}.pth", average, step, weights)
             if stop:
                 raise SystemExit(f"stage-2 kill gate at {step}; inspect checks.jsonl")
@@ -246,11 +362,14 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--base", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--scene-null", action="store_true")
+    parser.add_argument("--p1-only", action="store_true")
+    parser.add_argument("--evidence", type=float, default=EVIDENCE)
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--seed", type=int, default=41)
-    parser.add_argument("--steps", type=int, default=12000)
+    parser.add_argument("--steps", type=int, default=9000)
     parser.add_argument("--batch", type=int, default=2)
     main(parser.parse_args())

@@ -1,11 +1,13 @@
 """Crisp's joint RGB crop stream. Keep the simulator row with each example for ACF calibration."""
 
 import json
+import math
 import random
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 import accelerator
 import bench_raw
@@ -15,7 +17,8 @@ from tex_detailer import fit_null
 
 
 class CrispCrops:
-    def __init__(self, seed, device="cuda"):
+    def __init__(self, seed, device="cuda", scene_null=False):
+        self.scene_null = scene_null
         self.device = device
         self.rng = random.Random(seed)
         scenes = raw.scenes("train", "*", raw.raw_pairs.BIG)
@@ -31,12 +34,12 @@ class CrispCrops:
         self.bank = raw.noise_bank(raw.NOISE / "gr3.json", device)
         self.null_cache = {}
 
-    def simulate(self, scene, kind, index, row):
+    def simulate(self, scene, kind, index, row, clean=False):
         if kind == "bank":
             return raw.bank_noise(scene, row, False)
 
         def draw(x, r):
-            return raw.made_up_noise(x, r, False, True, None)
+            return x if clean else raw.made_up_noise(x, r, False, True, None)
 
         if kind == "accelerator":
             profile = self.trajectory[index]
@@ -66,39 +69,59 @@ class CrispCrops:
         corr, null = self.null_cache[key]
         return vr.Noise(row["shot"][0], row["read"][0].square(), corr), null
 
-    def example(self, picture):
+    def example(self, picture, kind=None):
         device = picture.device
-        if self.rng.random() < 0.35:
-            kind = "accelerator"
+        if kind is None:
+            if self.rng.random() < 0.35:
+                kind = "accelerator"
+            else:
+                kind = "bank" if self.rng.random() < raw.BANK_SHARE else "table"
+        if kind == "accelerator":
             index = self.rng.randrange(len(self.trajectory))
             row = {k: v[index : index + 1] for k, v in self.accel.items()}
             dim = torch.minimum(raw.exposure_draw(1, device, True), raw.LEVEL / (raw.FLOOR * row["shot"].mean(1)))
             row = raw.dimmed(row, dim.clamp_min(1))
-        elif self.rng.random() < raw.BANK_SHARE:
-            kind = "bank"
+        elif kind == "bank":
             row = raw.bank_drawn(1, picture.shape[-1], self.bank, True)
             index = row["iso"].item()
         else:
-            kind = "table"
-            row, picked = raw.drawn(1, device, self.levels, raw.TABLE_SHARE, True, return_index=True)
+            row, picked = raw.drawn(1, device, self.levels, 1.0, True, return_index=True)
             index = picked.item()
         latent = bench_raw.mosaiced(raw.softened(picture, 0.0, 0.9, self.follow(row)))
         camera, null = self.calibration(kind, index, row)
         noisy = self.simulate(latent, kind, index, row)
+        if self.scene_null and kind != "bank":
+            field = vr.unpack(F.avg_pool2d(vr.pack(latent), 33, 1, 16, count_include_pad=False))
+            reference = self.simulate(field, kind, index, row, clean=True)
+            residual = self.simulate(field, kind, index, row) - reference
+            unit = camera.whitener(vr.pack(reference))(vr.pack(residual))
+            null = fit_null(vr.unpack(unit))
         if kind == "accelerator":
-            profile = self.trajectory[index]
-            latent = accelerator.sample(
-                latent,
-                row,
-                latent.new_tensor([profile["wb"]]),
-                latent.new_tensor([profile["parameters"]]),
-                lambda x, _: x,
-            )
+            latent = self.simulate(latent, kind, index, row, clean=True)
         return noisy, latent, camera, null
 
+    def flatten(self, truth, surface=None):
+        n, _, h, w = truth.shape
+        flat = truth.new_zeros(n, 1, h, w)
+        y, x = (torch.arange(size, device=truth.device) for size in (h, w))
+        for mask in flat:
+            selected = surface
+            if selected is None:
+                draw = self.rng.random()
+                selected = "flat" if draw < 0.15 else "boundary" if draw < 0.40 else "original"
+            if selected == "flat":
+                mask.fill_(1)
+            elif selected == "boundary":
+                angle = self.rng.uniform(0, 2 * math.pi)
+                dx = x - self.rng.uniform(0.25, 0.75) * w
+                dy = y - self.rng.uniform(0.25, 0.75) * h
+                mask.copy_(((dx * math.cos(angle) + dy[:, None] * math.sin(angle)) / 4).sigmoid())
+        return torch.lerp(truth, raw.softened(truth, 6.0, 12.0), flat), flat
+
     @torch.no_grad()
-    def draw(self, n):
+    def draw(self, n, *, kind=None, surface=None):
         truth = bench_raw.full_colour(self.big.batch(n, self.device)[0][:, 0], 2)
+        truth, flat = self.flatten(truth, surface)
         printed = int(n * 0.5 + self.rng.random())
         ink = None
         if printed:
@@ -106,5 +129,13 @@ class CrispCrops:
             truth = torch.cat([laid, truth[printed:]])
         gain = raw.gains(bench_raw.mosaiced(truth), 0.25)
         truth = truth * gain[:, None]
-        noisy, latent, cameras, nulls = zip(*(self.example(t) for t in truth.split(1)))
-        return truth, torch.minimum(torch.cat(noisy), gain), torch.minimum(torch.cat(latent), gain), ink, cameras, nulls
+        noisy, latent, cameras, nulls = zip(*(self.example(t, kind) for t in truth.split(1)))
+        return (
+            truth,
+            torch.minimum(torch.cat(noisy), gain),
+            torch.minimum(torch.cat(latent), gain),
+            ink,
+            cameras,
+            nulls,
+            flat,
+        )
