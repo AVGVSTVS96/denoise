@@ -167,11 +167,14 @@ def killed(step, metrics, chart_rows):
 
 
 @torch.no_grad()
-def white_check(seed=41):
-    u = torch.randn(1, 512, 512, generator=torch.Generator().manual_seed(seed))
-    base = u.new_zeros(1, 3, 512, 512)
+def white_check(seed=41, fields=4):
+    # A single 20-px correlation blob spans ~80 cells (>0.1% of one 512² field), so average across
+    # independent realizations to measure the border-inclusive tail share stably.
+    u = torch.randn(fields, 512, 512, generator=torch.Generator().manual_seed(seed))
+    base = u.new_zeros(fields, 3, 512, 512)
     camera = vr.Noise.from_row({"shot": 0.0, "read": 1.0})
-    planes = features(base, u, [camera], [white_null(u)], u.new_zeros(1, 4, 256, 256), u.new_ones(1, 1, 1, 1))
+    null = white_null(u)
+    planes = features(base, u, [camera] * fields, [null] * fields, u.new_zeros(fields, 4, 256, 256), u.new_ones(fields, 1, 1, 1))
     energy = planes[:, 58:98].square().mean(1)
     z20, _ = evidence_gate(planes)
     hits = z20 > 6
