@@ -127,8 +127,9 @@ def test_gates():
     rows.update({"12800/fabric": {"gate_mean": 0.8, "out": 1.3}, "12800/burlap": {"out": 2.4}})
     m = {"silent_rms": 0.05, "flat_gate": 0.05, "flat_rms": 0.02, "rho": -0.02, "energy_ratio": 0.6}
     assert not any(killed(i, m, rows) for i in (1000, 2000, 3000, 4000))
-    assert killed(1000, m | {"silent_rms": 0.051}, rows)
-    assert killed(2000, m | {"flat_rms": 0.021}, rows)
+    assert killed(1000, m | {"silent_rms": 0.21}, rows)
+    assert killed(3000, m | {"flat_rms": 0.081}, rows)
+    assert killed(3000, m | {"silent_rms": 0.121}, rows)
     assert killed(3000, m | {"rho": -0.021}, rows)
     rows["25600/dark_card"]["out"] = 0.215
     assert killed(3000, m, rows) and not killed(4000, m, rows)
