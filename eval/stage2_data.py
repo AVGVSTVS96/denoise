@@ -29,7 +29,9 @@ class CrispCrops:
         rows = raw.measured(raw.NOISE / "cameras.json")
         self.levels = raw.table(rows, mixing=True, device=device)
         self.follow = raw.followed(rows, device)
-        self.trajectory = json.loads(Path(accelerator.__file__).with_suffix(".json").read_text())
+        trajectory = json.loads(Path(accelerator.__file__).with_suffix(".json").read_text())
+        high_iso = [r for r in trajectory if r.get("iso", 12800) >= 12800]
+        self.trajectory = high_iso or trajectory
         self.accel = raw.table([r["noise"] for r in self.trajectory], device=device)
         self.bank = raw.noise_bank(raw.NOISE / "gr3.json", device)
         self.null_cache = {}
@@ -90,13 +92,16 @@ class CrispCrops:
         if self.scene_null and kind != "bank":
             field = vr.unpack(F.avg_pool2d(vr.pack(latent), 33, 1, 16, count_include_pad=False))
             reference = self.simulate(field, kind, index, row, clean=True)
-            drawn = self.simulate(field, kind, index, row)
             if cap is not None:
-                drawn = torch.minimum(drawn, cap)
                 reference = torch.minimum(reference, cap)
-            residual = drawn - reference
-            unit = camera.whitener(vr.pack(reference))(vr.pack(residual))
-            null = fit_null(vr.unpack(unit))
+            whiten = camera.whitener(vr.pack(reference))
+            units = []
+            for _ in range(4):
+                drawn = self.simulate(field, kind, index, row)
+                if cap is not None:
+                    drawn = torch.minimum(drawn, cap)
+                units.append(vr.unpack(whiten(vr.pack(drawn - reference))))
+            null = fit_null(torch.cat(units, 0))
         if kind == "accelerator":
             latent = self.simulate(latent, kind, index, row, clean=True)
         return noisy, latent, camera, null
