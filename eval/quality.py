@@ -299,7 +299,11 @@ def leak_windows(made, clean, noisy, window=8, zone=1.0):
     energy = pooled(noise * noise)
     rho = pooled(error * noise) / (energy + 1e-12)
     samples = window * window * made.shape[1]
-    silent = pooled(truth * truth).sqrt() * samples**0.5 < zone * energy.sqrt()
+    truth_energy = pooled(truth * truth)
+    q15 = truth_energy.flatten(1).quantile(0.15, dim=1).view(-1, 1, 1, 1)
+    floor = torch.minimum(q15 * 1.5, 0.08 * energy)
+    excess = (truth_energy - floor).clamp(min=0)
+    silent = excess.sqrt() * samples**0.5 < zone * energy.sqrt()
     return rho, silent
 
 
