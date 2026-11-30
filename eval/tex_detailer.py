@@ -112,5 +112,9 @@ class TexDetailerV2(NAFNet):
                     z = z[..., ::2, ::2]
                 x = block(x) + self.scales[slot] * z
             details.append(head(x))
-        ratio = 0.35 * haar_idwt_ll0(details[1], details[0]).to(x0.dtype).tanh()
+        detail = haar_idwt_ll0(details[1], details[0])
+        # Preserve sub-percent changes around 1 in the mixed-precision training path.
+        if detail.dtype != x0.dtype:
+            detail = detail.to(x0.dtype)
+        ratio = 0.35 * detail.tanh()
         return x0 * (1 + alpha * ratio)

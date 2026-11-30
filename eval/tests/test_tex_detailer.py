@@ -8,6 +8,7 @@ import onnxruntime as ort
 import pytest
 import torch
 import torch.nn.functional as F
+from onnxconverter_common.float16 import convert_float_to_float16
 
 import train_raw
 import verify_raw as vr
@@ -61,6 +62,15 @@ def test_export(tmp_path):
     err = np.abs(actual - model(*args).detach().numpy()).max()
     print(f"opset17 fp32 max abs error {err:.9g}")
     assert err < 1e-5
+    fp16 = tmp_path / "detail-fp16.onnx"
+    converted = convert_float_to_float16(graph)
+    onnx.save(converted, fp16)
+    assert fp16.stat().st_size <= 5_000_000
+    half = ort.InferenceSession(str(fp16), options, providers=["CPUExecutionProvider"])
+    feeds = {info.name: x.half().numpy() for info, x in zip(half.get_inputs(), args, strict=True)}
+    actual = half.run(None, feeds)[0]
+    reference = runtime.run(None, {k: v.astype(np.float32) for k, v in feeds.items()})[0]
+    assert np.max(np.abs(actual - reference)) < 0.002
 
 
 def test_training(tmp_path):
