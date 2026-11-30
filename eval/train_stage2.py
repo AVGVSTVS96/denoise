@@ -18,7 +18,7 @@ from dists_metric import Dists
 from stage2_chart import chart
 from tex_detailer import EVIDENCE, TexDetailerV2, evidence_gate, features, white_null
 
-WEIGHTS = {"spectrum": 1.0, "energy": 2.0, "silence": 10.0, "leak": 5.0, "dists": 2.0, "direction": 0.04}
+WEIGHTS = {"spectrum": 1.5, "energy": 4.0, "silence": 4.0, "leak": 5.0, "dists": 2.0, "direction": 0.04}
 
 
 def pooled(x):
@@ -79,17 +79,20 @@ def losses(output, x0, truth, noisy, ink, metric, latent=None, *, gate_packed, f
     w32 = F.avg_pool2d(weight, 2, 1)
     terms = {
         "spectrum": masked(distance, w32),
-        "energy": masked((actual - wanted).abs(), weight),
-        "silence": masked(pooled(delta.abs()), silent),
+        "energy": masked((actual - wanted).abs() + (rms(a2) - rms(m2)).abs(), weight),
+        "silence": masked(pooled(delta.abs()) + 2.0 * a2, silent),
         "leak": rho.square().mean(),
         "direction": masked(1 - pooled(delta * missing) / ((a2 + 0.05**2).sqrt() * rms(m2)), weight),
     }
     if metric is not None:
         terms["dists"] = metric(target + mask * (out - target), target).mean()
+    # Measure flat_gate and flat_rms on interior flat cells (>32 px from boundary bleed) when present.
+    flat_interior = (flat > 0.99).float() * (1 - F.max_pool2d((flat < 0.99).float(), 5, 1, 2))
+    flat_eval = flat_interior if flat_interior.sum().item() > 0 else flat
     metrics = {
-        "flat_gate_sum": (gate * flat).sum(),
-        "flat_power": (a2 * flat).sum(),
-        "flat_count": flat.sum(),
+        "flat_gate_sum": (gate * flat_eval).sum(),
+        "flat_power": (a2 * flat_eval).sum(),
+        "flat_count": flat_eval.sum(),
         "open_silent_power": (a2 * silent * gate).sum(),
         "open_silent_count": (silent * gate).sum(),
         "silent_power": (a2 * silent).sum(),
@@ -297,6 +300,11 @@ def main(args):
             raise SystemExit(1)
         return
     model = TexDetailerV2(args.evidence).to(device)
+    with torch.no_grad():
+        for scale in model.scales:
+            scale.fill_(0.1)
+        for head in model.heads:
+            torch.nn.init.normal_(head.weight, 0.0, 1e-2)
     average = copy.deepcopy(model).eval().requires_grad_(False)
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4)
     metric = Dists(offline=True).to(device).eval().requires_grad_(False)
