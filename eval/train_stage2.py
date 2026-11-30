@@ -1,0 +1,219 @@
+"""Train the frozen-base TexDetailer. Run --preflight before starting an experiment."""
+
+import argparse
+import copy
+import json
+import math
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+import bench_raw
+import quality
+import train_raw as raw
+from dists_metric import Dists
+from stage2_chart import chart
+from tex_detailer import TexDetailerV2, features
+
+START = {"spectrum": 1.0, "energy": 2.0, "silence": 4.0, "leak": 0.5, "dists": 0.1, "direction": 0.05}
+BUDGET = {"spectrum": 1.0, "energy": 0.5, "silence": 1.0, "leak": 0.5, "dists": 0.3, "direction": 0.2}
+
+
+def pooled(x):
+    return F.avg_pool2d(x, 16)
+
+
+def masked(x, weight):
+    return (x * weight).sum() / weight.sum().clamp_min(1e-8)
+
+
+def fine(luma):
+    return luma - quality.blurred(luma, quality.SIGMAS[0])
+
+
+def rms(energy):
+    return energy.clamp_min(1e-12).sqrt()
+
+
+def zones(missing, noise_power, truth, ink):
+    power = pooled(missing.square())
+    floor = torch.minimum(power.flatten(1).quantile(0.15, dim=1)[:, None, None, None] * 1.5, 0.08 * noise_power)
+    d = (power - floor).clamp_min(0).sqrt() * 16 / rms(noise_power)
+    hard = quality.roughness(truth)[2] > quality.STEP
+    if ink is not None:
+        hard[: len(ink)] |= F.max_pool2d(ink, raw.CLEAR, 1, raw.CLEAR // 2) >= raw.INK
+    return ((d - 1) * 2).clamp(0, 1) * (F.max_pool2d(hard.float(), 16) == 0)
+
+
+def log_psd(luma):
+    tiles = luma[:, 0].unfold(1, 32, 16).unfold(2, 32, 16)
+    hann = torch.hann_window(32, periodic=False, device=luma.device)
+    spec = torch.fft.fft2(tiles * hann[:, None] * hann).abs().square()
+    flat = spec.reshape(-1, 1, 32, 32)
+    smoothed = F.avg_pool2d(F.pad(flat, (1,) * 4, mode="circular"), 3, 1).reshape_as(spec)
+    freq = torch.fft.fftfreq(32, device=luma.device)
+    return (smoothed[..., freq[:, None].square() + freq.square() > 0.1**2] + 1e-6).log()
+
+
+def losses(output, x0, truth, noisy, ink, metric, latent=None):
+    # Demosaic the actual sensor noise separately to exclude demosaicing error on clean edges.
+    noise_rgb = bench_raw.bilinear(noisy - (bench_raw.mosaiced(truth) if latent is None else latent))
+    out, target, base, given = [(v + 1) * 0.5 for v in raw.developed(output, truth, x0, truth + noise_rgb)]
+    luma, real, precise, noisy_luma = [quality.planes(v)[:, :1] for v in (out, target, base, given)]
+    delta, missing, noise = fine(luma - precise), fine(real - precise), fine(noisy_luma - real)
+    n2, a2, m2 = (pooled(v.square()) for v in (noise, delta, missing))
+    texture = zones(missing, n2, target, ink)
+    silent = 1 - texture
+    mask = F.interpolate(texture, scale_factor=16, mode="nearest")
+    actual, wanted = (rms(pooled(fine(v).square())) for v in (luma, real))
+    rho = pooled(delta * noise) / n2.clamp_min(1e-10)
+    distance = (log_psd(luma) - log_psd(real)).abs().mean(-1)[:, None]
+    w32 = F.avg_pool2d(texture, 2, 1)
+    terms = {
+        "spectrum": masked(distance, w32),
+        "energy": masked((actual - wanted).abs(), texture),
+        "silence": masked(pooled(delta.abs()), silent),
+        "leak": rho.square().mean(),
+        "direction": masked(1 - pooled(delta * missing) / (rms(a2) * rms(m2)), texture),
+    }
+    if metric is not None:
+        terms["dists"] = metric(target + mask * (out - target), target).mean()
+    metrics = {
+        "silent_rms": masked(a2, silent).sqrt(),
+        "energy_ratio": masked(actual, texture) / masked(wanted, texture).clamp_min(1e-10),
+        "rho": rho.mean(),
+        "silent_count": silent.sum(),
+        "texture_count": texture.sum(),
+    }
+    return terms, metrics
+
+
+def head_norms(terms, model):
+    heads = tuple(model.heads.parameters())
+    return {
+        k: torch.stack([g.norm() for g in torch.autograd.grad(term, heads, retain_graph=True)]).norm().item()
+        for k, term in terms.items()
+    }
+
+
+def calibrate(norms):
+    if any(not math.isfinite(x) or x <= 0 for x in norms.values()):
+        raise ValueError("step-300 minibatch needs finite, nonzero head gradients for every loss")
+    return {k: budget * norms["spectrum"] / norms[k] for k, budget in BUDGET.items()}
+
+
+def record(path, row):
+    with path.open("a") as f:
+        print(json.dumps(row, allow_nan=False), file=f)
+
+
+def snapshot(path, average, step, weights):
+    temp = path.with_suffix(".tmp")
+    torch.save({"model": average.state_dict(), "step": step, "weights": weights}, temp)
+    temp.replace(path)
+
+
+def killed(step, metrics, chart_rows):
+    if step == 1000:
+        return not (metrics["silent_count"] > 0 and metrics["silent_rms"] <= 0.05) or any(
+            not (v["out"] <= v["base"] + 0.02) for k, v in chart_rows.items() if not k.endswith("fabric")
+        )
+    return not (0.6 <= metrics["energy_ratio"] <= 1.15 and abs(metrics["rho"]) <= 0.02) or not (
+        chart_rows["12800/fabric"]["out"] >= 1.3
+    )
+
+
+def main(args):
+    torch.manual_seed(args.seed)
+    args.out.mkdir(parents=True, exist_ok=True)
+    settings = json.loads(args.base.with_name("run.json").read_text())
+    if settings.get("local_sca") != 33 or not settings.get("physics_cond"):
+        raise ValueError("Stage 2 requires a physics-conditioned LocalMean(33) base")
+    base = raw.trained(args.base, "cpu").requires_grad_(False)
+    rows = chart(base)
+    record(args.out / "preflight.jsonl", {"base": str(args.base), "flats": rows})
+    if not all(v["max_abs_plane_mean"] <= 1 for v in rows.values()):
+        raise SystemExit("statistics-plane preflight failed; inspect preflight.jsonl")
+    if args.preflight:
+        return
+    from stage2_data import CrispCrops
+
+    device = args.device
+    clean_up = raw.cleaner(base.to(device))
+    model = TexDetailerV2().to(device)
+    average = copy.deepcopy(model).eval().requires_grad_(False)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4)
+    metric = Dists(offline=True).to(device).eval().requires_grad_(False)
+    crops = CrispCrops(args.seed, device)
+    weights = START.copy()
+    started = time.monotonic()
+    dists_interval = 1
+    for step in range(1, args.steps + 1):
+        phase = max(0, step - 300) / max(1, args.steps - 300)
+        optimizer.param_groups[0]["lr"] = min(step / 300, 1) * (1e-6 + 1.99e-4 * (1 + math.cos(math.pi * phase)) / 2)
+        # A crop containing only hard edges or print cannot calibrate the texture terms.
+        for _ in range(8 if step == 300 else 1):
+            with torch.no_grad():
+                truth, noisy, latent, ink, cameras, nulls = crops.draw(args.batch)
+                x0 = torch.cat([clean_up(tile, tile.mean().clamp_min(1e-8).item()) for tile in noisy.split(1)])
+                z = torch.randn_like(raw.pack(noisy))
+                inputs = features(x0, noisy, cameras, nulls, z, jitter=True)
+            with torch.autocast(device, torch.bfloat16):
+                output = model(inputs, x0, 1.0)
+            use_dists = step % dists_interval == 0
+            terms, _metrics = losses(output, x0, truth, noisy, ink, metric if use_dists else None, latent)
+            norms = head_norms(terms, model) if step % 100 == 0 else None
+            if step != 300 or all(norm > 0 for norm in norms.values()):
+                break
+        if norms is not None:
+            if step == 300:
+                weights = calibrate(norms)
+            record(
+                args.out / "gradients.jsonl",
+                {
+                    "step": step,
+                    "norms": norms,
+                    "weights": weights,
+                    "weighted": {k: v * weights[k] for k, v in norms.items()},
+                },
+            )
+        optimizer.zero_grad(set_to_none=True)
+        total = sum(weights[k] * term for k, term in terms.items())
+        total.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        optimizer.step()
+        with torch.no_grad():
+            torch._foreach_lerp_(list(average.parameters()), list(model.parameters()), 0.001)
+        if step == 100:
+            if device == "cuda":
+                torch.cuda.synchronize()
+            seconds_per_step = (time.monotonic() - started) / 100
+            dists_interval = 2 if seconds_per_step > 0.45 else 1
+            record(
+                args.out / "checks.jsonl",
+                {"step": step, "seconds_per_step": seconds_per_step, "dists_interval": dists_interval},
+            )
+        if step % 1000 == 0 or step == args.steps:
+            with torch.no_grad():
+                _, checked = losses(average(inputs, x0, 1.0), x0, truth, noisy, ink, metric, latent)
+                metrics = {k: v.item() for k, v in checked.items()}
+                rows = chart(base, average)
+            stop = step in (1000, 3000) and killed(step, metrics, rows)
+            record(args.out / "checks.jsonl", {"step": step, "metrics": metrics, "chart": rows, "killed": stop})
+            snapshot(args.out / f"ema-{(step // 1000) % 3}.pth", average, step, weights)
+            if stop:
+                raise SystemExit(f"stage-2 kill gate at {step}; inspect checks.jsonl")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("--steps", type=int, default=12000)
+    parser.add_argument("--batch", type=int, default=2)
+    main(parser.parse_args())

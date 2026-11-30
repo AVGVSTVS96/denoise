@@ -574,12 +574,12 @@ def as_trained(model, weights):
     return model
 
 
-def trained(weights):
+def trained(weights, device="cuda"):
     """A saved model, faithful or joint, at whatever width it was trained, to run on tiles of any size (as_trained)."""
     state = torch.load(weights, map_location="cpu")
     model = shaped(state)
     model.load_state_dict(state)
-    return as_trained(model, weights).cuda().eval()
+    return as_trained(model, weights).to(device).eval()
 
 
 def widened(state):
@@ -861,7 +861,7 @@ def sampled(h, w, device):
     return at
 
 
-def developed(result, truth):
+def developed(result, truth, *others):
     """Camera RGB (N, 3, H, W) and its truth, each as the picture bench_raw.score_one looks at, from -1 to 1:
     a white balance, the colour matrix, the truth's median brought to mid-grey, the tone curve."""
     n = truth.shape[0]
@@ -871,7 +871,7 @@ def developed(result, truth):
     a, b = srgb(result), srgb(truth)
     exposure = 0.108 / b.flatten(1).median(1).values.clamp(min=1e-6).view(n, 1, 1, 1)
     look = lambda p: tone(p * exposure).clamp(0, 1) * 2 - 1
-    return look(a), look(b)
+    return look(a), look(b), *(look(srgb(other)) for other in others)
 
 
 def perceptual_loss(result, truth):
@@ -956,7 +956,7 @@ def cleaner(model, tiled=False):
         offsets = [None] * len(mosaics) if apart is None else apart.split(8)
         known = None if levels is None else torch.as_tensor(levels, dtype=torch.float32) * torch.tensor([gain, gain**2])
         metadata = None if profile is None else physics.from_profile(profile, gain, mosaics.device)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast(mosaics.device.type, torch.bfloat16):
             parts = [
                 made(model, model(fed(model, part * gain, off, known, metadata)).float())
                 for part, off in zip(mosaics.split(8), offsets)
@@ -1153,7 +1153,7 @@ class Crops:
                 self.pool[rng.randrange(self.room)] = fresh
             time.sleep(1 / self.reads if len(self.pool) == self.room else 0.05)
 
-    def batch(self, n):
+    def batch(self, n, device="cuda"):
         while len(self.pool) < self.room // 4:
             time.sleep(1)
         pairs, kinds, moves = [], [], []
@@ -1174,8 +1174,8 @@ class Crops:
             pairs.append(np.ascontiguousarray(pair[self.frames]))
             kinds.append(synthetic)
             moves.append((dx, dy))
-        crops = torch.from_numpy(np.stack(pairs)).cuda().float()
-        return crops, torch.tensor(kinds, device="cuda"), torch.tensor(moves, device="cuda")
+        crops = torch.from_numpy(np.stack(pairs)).to(device=device, dtype=torch.float32)
+        return crops, torch.tensor(kinds, device=device), torch.tensor(moves, device=device)
 
 
 class BigCrops(Crops):
@@ -1250,11 +1250,11 @@ def bank_noise(clean, row, offsets):
     return clean + row["unit"] * variance.sqrt() + sites(row["offset"] * offsets, clean)
 
 
-def noise_bank(profile):
+def noise_bank(profile, device="cuda"):
     """A camera's noise fields on the GPU, and its shot noise, read noise and black offset per ISO and colour plane."""
     levels = json.loads(profile.read_text())["iso"].values()
-    fields = torch.from_numpy(np.load(profile.with_suffix(".npy"))).cuda()
-    part = lambda kind: torch.tensor([level.get(kind, [0.0] * 4) for level in levels], device="cuda")
+    fields = torch.from_numpy(np.load(profile.with_suffix(".npy"))).to(device)
+    part = lambda kind: torch.tensor([level.get(kind, [0.0] * 4) for level in levels], device=device)
     return fields, part("shot"), part("read"), part("offset")
 
 
@@ -1405,7 +1405,7 @@ def table(rows, mixing=False, device="cuda"):
     return found | {"mix": torch.tensor(mixers(rows), device=device)} if mixing else found
 
 
-def drawn(n, device, levels, share, exp_mix=False):
+def drawn(n, device, levels, share, exp_mix=False, *, return_index=False):
     """n rows of noise levels for crops at LEVEL brightness: a share of them a table's, the rest made up.
 
     A table's row is taken whole: the photo is taken as shot 1-16x darker than LEVEL and brought up, as
@@ -1415,7 +1415,7 @@ def drawn(n, device, levels, share, exp_mix=False):
     plane's own, and read noise of 1 to 300 raw counts. The ladders the table is fitted on start
     around ISO 800, so the made-up rows are what covers a nearly clean photo. A made-up row has no
     mixing of its own and keeps that of the table's row it stands in for, so it draws from the table's
-    spread, where most rows have none.
+    spread, where most rows have none. With return_index the second result identifies that mixing row.
     """
     shot = spread(n, device, LEVEL / 3000, LEVEL / FLOOR)
     read = shot * spread(n, device, 0.5, 8)
@@ -1429,7 +1429,7 @@ def drawn(n, device, levels, share, exp_mix=False):
         "step": read / spread(n, device, *READ_COUNTS),
     }
     if not levels:
-        return made_up
+        return (made_up, None) if return_index else made_up
     pick = torch.randint(len(levels["shot"]), (n,), device=device)
     row = {part: values[pick] for part, values in levels.items()}
     exposure = exposure_draw(n, device, exp_mix)
@@ -1437,7 +1437,8 @@ def drawn(n, device, levels, share, exp_mix=False):
     each = lambda values: (n, *[1] * (values.dim() - 1))
     row = dimmed(row, dim)
     measured = torch.rand(n, device=device) < share
-    return row | {part: torch.where(measured.view(each(values)), row[part], values) for part, values in made_up.items()}
+    result = row | {part: torch.where(measured.view(each(values)), row[part], values) for part, values in made_up.items()}
+    return (result, pick) if return_index else result
 
 
 def dimmed(row, times):
@@ -1467,12 +1468,12 @@ def strength(row):
     return (LEVEL * row["shot"] + row["read"] ** 2).mean(1).sqrt()
 
 
-def followed(rows):
+def followed(rows, device="cuda"):
     """How far a row's noise is from weak to strong, 0 to 1, as a function of the row: a straight line
     in stops of strength() between FOLLOWED's two rows of fit_noise.py's table, one camera's at two ISOs."""
     camera, *isos = FOLLOWED
     found = {row["iso"]: row for row in rows if row.get("camera") == camera}
-    weak, strong = strength(table([found[iso] for iso in isos])).tolist()
+    weak, strong = strength(table([found[iso] for iso in isos], device=device)).tolist()
     return lambda row: (torch.log(strength(row) / weak) / math.log(strong / weak)).clamp(0, 1)
 
 

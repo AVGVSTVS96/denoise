@@ -6,15 +6,24 @@ Weights and license in dists_weights are from https://github.com/dingkeyan93/DIS
 from pathlib import Path
 
 import torch
-from torch import nn
 import torch.nn.functional as F
-from torchvision.models import vgg16, VGG16_Weights
+from torch import nn
+from torchvision.models import VGG16_Weights, vgg16
 
 
 class Dists(nn.Module):
-    def __init__(self):
+    def __init__(self, *, offline=False):
         super().__init__()
-        features = vgg16(weights=VGG16_Weights.IMAGENET1K_V1).features
+        weights = VGG16_Weights.IMAGENET1K_V1
+        if offline:
+            path = Path(torch.hub.get_dir()) / "checkpoints" / weights.url.rsplit("/", 1)[1]
+            features = vgg16(weights=None).features
+            state = torch.load(path, weights_only=True, map_location="cpu")
+            features.load_state_dict(
+                {k.removeprefix("features."): v for k, v in state.items() if k.startswith("features.")}
+            )
+        else:
+            features = vgg16(weights=weights).features
         self.stages = nn.ModuleList(features[a:b] for a, b in ((0, 4), (5, 9), (10, 16), (17, 23), (24, 30)))
         kernel = torch.tensor([0.25, 0.5, 0.25])
         self.register_buffer("kernel", kernel[:, None] * kernel)
