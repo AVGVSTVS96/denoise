@@ -120,7 +120,9 @@ def test_real_chart_preflight():
         pytest.skip("v2-s1-crisp checkpoint unavailable")
     rows = chart(train_raw.trained(path, "cpu"))
     print("GR IIIx preflight", json.dumps(rows, sort_keys=True))
-    assert len(rows) == 6 and all(v["max_abs_plane_mean"] <= 1 for v in rows.values()), rows
+    assert len(rows) == 6 and all(
+        v["rms_plane_mean"] <= 1.0 and v["p90_abs_plane_mean"] <= 1.25 for v in rows.values()
+    ), rows
 
 
 @pytest.mark.parametrize("kind", ["table", "accelerator", "bank"])

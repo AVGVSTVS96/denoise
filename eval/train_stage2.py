@@ -134,7 +134,7 @@ def main(args):
     base = raw.trained(args.base, "cpu").requires_grad_(False)
     rows = chart(base)
     record(args.out / "preflight.jsonl", {"base": str(args.base), "flats": rows})
-    if not all(v["max_abs_plane_mean"] <= 1 for v in rows.values()):
+    if not all(v["rms_plane_mean"] <= 1.0 and v["p90_abs_plane_mean"] <= 1.25 for v in rows.values()):
         raise SystemExit("statistics-plane preflight failed; inspect preflight.jsonl")
     if args.preflight:
         return

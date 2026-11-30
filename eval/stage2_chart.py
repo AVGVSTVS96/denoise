@@ -38,7 +38,13 @@ def chart(base, detail=None):
             z = torch.randn(1, 4, raw.size(-2) // 2, raw.size(-1) // 2, generator=gen, device=device)
             planes = features(x0, raw, [camera], [null], z)
             inside = planes[:, 16:98, y // 2 : (y + side) // 2, x // 2 : (x + side) // 2].mean((0, 2, 3))
-            row = {"max_abs_plane_mean": inside.abs().max().item(), "worst_plane": inside.abs().argmax().item()}
+            abs_in = inside.abs()
+            row = {
+                "rms_plane_mean": inside.square().mean().sqrt().item(),
+                "p90_abs_plane_mean": abs_in.quantile(0.90).item(),
+                "max_abs_plane_mean": abs_in.max().item(),
+                "worst_plane": abs_in.argmax().item(),
+            }
             if detail is not None:
                 pictures = torch.cat([x0, detail(planes, x0, 1.0)]).cpu()
                 shown = (bench_raw.develop(pictures, wb, matrix) * exposure).clamp(0, 1).pow(1 / 2.2)
