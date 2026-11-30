@@ -282,6 +282,7 @@ import torch
 import bench_raw
 import evaluate
 import merge
+import physics
 import quality
 import raw_pairs
 import text_bank
@@ -369,7 +370,7 @@ def held(numbers, device):
     return torch.tensor(numbers, device=device)
 
 
-def network(width=32, joint=False, burst=1, apart=False, merged=False):
+def network(width=32, joint=False, burst=1, apart=False, merged=False, physics_cond=False):
     from nafnet import CONFIGS, NAFNet
 
     class Merged(NAFNet):
@@ -388,7 +389,10 @@ def network(width=32, joint=False, burst=1, apart=False, merged=False):
 
         def forward(self, planes):
             merged = planes[:, :12]
-            x, skips = self.intro(merged) + self.more(planes[:, 12:]), []
+            return self.decode(merged, self.more(planes[:, 12:]))
+
+        def decode(self, merged, auxiliary):
+            x, skips = self.intro(merged) + auxiliary, []
             for encoder, down in zip(self.encoders, self.downs):
                 x = encoder(x)
                 skips.append(x)
@@ -398,6 +402,20 @@ def network(width=32, joint=False, burst=1, apart=False, merged=False):
                 x = decoder(up(x) + skip)
             return self.ending(x) + merged
 
+    if physics_cond:
+        if not joint or burst != 1 or merged:
+            raise ValueError("physics conditioning requires a single-frame joint network")
+
+        class Conditioned(Merged):
+            def __init__(self):
+                NAFNet.__init__(self, CONFIGS[f"nafnet-sidd-w{width}"], img_channel=12)
+                self.physics = torch.nn.Conv2d(7, width, 1, bias=False)
+                torch.nn.init.zeros_(self.physics.weight)
+
+            def forward(self, planes):
+                return self.decode(planes[:, :12], self.physics(planes[:, 12:]))
+
+        return Conditioned()
     if merged:
         return Merged()
     if burst == 1:
@@ -464,7 +482,14 @@ def shaped(state):
     told how far a burst's frames sit apart or not."""
     first, others = state["intro.weight"], state.get("others.weight")
     slots = 1 if others is None else 1 + others.shape[1] // 12
-    return network(first.shape[0], first.shape[1] == 12, slots, "apart.weight" in state, "more.weight" in state)
+    return network(
+        first.shape[0],
+        first.shape[1] == 12,
+        slots,
+        "apart.weight" in state,
+        "more.weight" in state,
+        "physics.weight" in state,
+    )
 
 
 class Mean(torch.nn.Module):
@@ -570,7 +595,7 @@ def handed(mosaics, levels):
         return torch.cat([planes, found - planes, spread(mosaics[:, 0]) - planes, LEVEL * more], 1)
 
 
-def fed(model, mosaics, apart=None, levels=None):
+def fed(model, mosaics, apart=None, levels=None, metadata=None, augment=False):
     """What a network takes of mosaics (N, H, W): their four planes, spread to twelve for a joint one.
 
     A burst network takes bursts (N, frames, H, W), the picked frame first, as each frame's twelve
@@ -597,6 +622,8 @@ def fed(model, mosaics, apart=None, levels=None):
         planes = burst[:, held(slot, planes.device)].flatten(0, 1)
     spread = torch.nn.functional.conv2d(planes, held(SPREAD, planes.device)[:, :, None, None])
     spread = spread.view(len(mosaics), -1, *spread.shape[-2:])
+    if hasattr(model, "physics"):
+        return torch.cat([spread, physics.maps(planes, metadata, augment)], 1)
     if not hasattr(model, "apart"):
         return spread
     told = spread.new_zeros(len(spread), slots(model) - 1, 2, *spread.shape[-2:])
@@ -882,21 +909,22 @@ def cleaner(model, tiled=False):
     and with them, for a network that is told it, how far their later frames sit apart (fed()), or,
     for one that takes a merged burst, their frames' noise levels (frames, 2) on the mosaics' scale."""
 
-    def at(mosaics, gain, apart=None, levels=None):
+    def at(mosaics, gain, apart=None, levels=None, profile=None):
         offsets = [None] * len(mosaics) if apart is None else apart.split(8)
         known = None if levels is None else torch.as_tensor(levels, dtype=torch.float32) * torch.tensor([gain, gain**2])
+        metadata = None if profile is None else physics.from_profile(profile, gain, mosaics.device)
         with torch.autocast("cuda", torch.bfloat16):
             parts = [
-                made(model, model(fed(model, part * gain, off, known)).float())
+                made(model, model(fed(model, part * gain, off, known, metadata)).float())
                 for part, off in zip(mosaics.split(8), offsets)
             ]
         return torch.cat(parts) / gain
 
-    def clean_up(mosaics, mean, apart=None, levels=None):
+    def clean_up(mosaics, mean, apart=None, levels=None, profile=None):
         gain = min(max(LEVEL / mean, 1), MAX_GAIN)
         if tiled:
-            return torch.cat([at(tile[None], tile_gain(tile, gain)) for tile in mosaics])
-        return at(mosaics, gain, apart, levels)
+            return torch.cat([at(tile[None], tile_gain(tile, gain), profile=profile) for tile in mosaics])
+        return at(mosaics, gain, apart, levels, profile)
 
     return clean_up
 
@@ -932,7 +960,7 @@ def bright(clean_up):
 
 
 @torch.no_grad()
-def denoise(model, mosaic, tile=1024, overlap=64, window=None, apart=None, levels=None):
+def denoise(model, mosaic, tile=1024, overlap=64, window=None, apart=None, levels=None, profile=None):
     """A whole normalised RGGB mosaic (H, W float32 numpy) through the model, in overlapping tiles.
 
     The photo's mean sets the gain, as a crop's does in training, and tile_gain() holds it down for a
@@ -970,7 +998,10 @@ def denoise(model, mosaic, tile=1024, overlap=64, window=None, apart=None, level
                 None if levels is None else torch.as_tensor(levels, dtype=torch.float32) * torch.tensor([own, own**2])
             )
             with torch.autocast("cuda", torch.bfloat16):
-                result = made(model, model(fed(model, shown, near, known)).float())[0].cpu().numpy()
+                metadata = None
+                if profile is not None:
+                    metadata = physics.from_profile(profile, own, device)
+                result = made(model, model(fed(model, shown, near, known, metadata)).float())[0].cpu().numpy()
             out[..., y : y + tile, x : x + tile] += result / own * fade
             weight[y : y + tile, x : x + tile] += fade
     kept = slice(top + overlap, top + overlap + height), slice(left + overlap, left + overlap + width)
@@ -1126,6 +1157,12 @@ def spread(n, device, low, high):
     return torch.exp(torch.empty(n, device=device).uniform_(math.log(low), math.log(high)))
 
 
+def exposure_draw(n, device, exp_mix):
+    if not exp_mix:
+        return spread(n, device, 1, 16)
+    return torch.where(torch.rand(n, device=device) < 0.7, spread(n, device, 1, 4), spread(n, device, 4, 16))
+
+
 def windows(fields, n, size, frame=None):
     """n windows of mosaics (frames, H, W), each from a frame picked at random, or from the n frames
     named, and starting on red.
@@ -1145,7 +1182,7 @@ def sites(planes, like):
     return unpack(planes.view(n, 4, 1, 1).expand(n, 4, h // 2, w // 2))
 
 
-def bank_drawn(n, size, bank):
+def bank_drawn(n, size, bank, exp_mix=False):
     """n rows of the GR III's real noise for crops of that size at LEVEL brightness: each a window of one
     ISO's unit-strength field, with which ISO, and that ISO's shot noise, read noise and black offset
     per colour plane.
@@ -1156,7 +1193,7 @@ def bank_drawn(n, size, bank):
     fields, shot, read, offset = bank
     iso, unit = windows(fields, n, size)
     darkest = LEVEL / (FLOOR * shot[iso].mean(1))
-    dim = torch.minimum(spread(n, fields.device, 1, 16), darkest).clamp(min=1).view(n, 1)
+    dim = torch.minimum(exposure_draw(n, fields.device, exp_mix), darkest).clamp(min=1).view(n, 1)
     return {"iso": iso, "unit": unit, "shot": shot[iso] * dim, "read": read[iso] * dim, "offset": offset[iso] * dim}
 
 
@@ -1198,7 +1235,7 @@ def dark_bank(path):
     )
 
 
-def dark_drawn(n, size, own):
+def dark_drawn(n, size, own, exp_mix=False):
     """n rows of one camera's own noise for crops of that size at LEVEL brightness: each a window of one of
     its dark frames, with which frame, that frame's read noise, its ISO's shot noise and its filter.
 
@@ -1208,7 +1245,7 @@ def dark_drawn(n, size, own):
     frame, unit = windows(fields, n, size)
     row = {part: values[frame] for part, values in levels.items()} | {"iso": frame, "unit": unit}
     darkest = LEVEL / (FLOOR * row["shot"].mean(1))
-    return dimmed(row, torch.minimum(spread(n, fields.device, 1, 16), darkest).clamp(min=1))
+    return dimmed(row, torch.minimum(exposure_draw(n, fields.device, exp_mix), darkest).clamp(min=1))
 
 
 def dark_noise(clean, row):
@@ -1301,7 +1338,7 @@ def filtered(scene, row):
     return torch.lerp(scene, mixed(scene * balance, taps, "reflect") / balance, row["smoothed"].view(-1, 1, 1))
 
 
-def table(rows, mixing=False):
+def table(rows, mixing=False, device="cuda"):
     """Rows of noise levels on the GPU: shot, read, offset and tail per colour plane (rows, 4), the rest (rows,),
     and with mixing each row's filter of mixers().
 
@@ -1321,11 +1358,11 @@ def table(rows, mixing=False):
         "tail": [planes(row.get("tail", BELL)) for row in rows],
         "step": [row.get("step", 0.0) for row in rows],
     }
-    found = {part: torch.tensor(values, device="cuda") for part, values in parts.items()}
-    return found | {"mix": torch.tensor(mixers(rows), device="cuda")} if mixing else found
+    found = {part: torch.tensor(values, device=device) for part, values in parts.items()}
+    return found | {"mix": torch.tensor(mixers(rows), device=device)} if mixing else found
 
 
-def drawn(n, device, levels, share):
+def drawn(n, device, levels, share, exp_mix=False):
     """n rows of noise levels for crops at LEVEL brightness: a share of them a table's, the rest made up.
 
     A table's row is taken whole: the photo is taken as shot 1-16x darker than LEVEL and brought up, as
@@ -1352,7 +1389,8 @@ def drawn(n, device, levels, share):
         return made_up
     pick = torch.randint(len(levels["shot"]), (n,), device=device)
     row = {part: values[pick] for part, values in levels.items()}
-    dim = torch.minimum(spread(n, device, 1, 16), LEVEL / (FLOOR * row["shot"].mean(1))).clamp(min=1)
+    exposure = exposure_draw(n, device, exp_mix)
+    dim = torch.minimum(exposure, LEVEL / (FLOOR * row["shot"].mean(1))).clamp(min=1)
     each = lambda values: (n, *[1] * (values.dim() - 1))
     row = dimmed(row, dim)
     measured = torch.rand(n, device=device) < share
@@ -1598,6 +1636,20 @@ def validate(model, val):
     return float(np.mean(scores))
 
 
+def term_gradients(terms, model):
+    """Weighted loss contributions before clipping, probed on the same minibatch."""
+    weights = (model.ending.weight, model.decoders[0][0].conv1.weight)
+    found = {}
+    for name, term in terms.items():
+        ending, decoder = torch.autograd.grad(term, weights, retain_graph=True)
+        found[name] = {
+            "loss": term.detach().item(),
+            "ending_norm": ending.norm().item(),
+            "decoder0_conv1_norm": decoder.norm().item(),
+        }
+    return found
+
+
 def main(args):
     if args.joint and args.size[-1] % (32 * args.bin):
         raise SystemExit("the joint crops' size has to be a multiple of 32 times --bin")
@@ -1624,11 +1676,14 @@ def main(args):
         raise SystemExit(
             "--merged merges the joint crops' frames outside the network, for a --joint run without --burst"
         )
-    model = network(args.width, bool(args.joint), args.burst, args.apart, bool(args.merged))
+    model = network(args.width, bool(args.joint), args.burst, args.apart, bool(args.merged), args.physics_cond)
     model = model.cuda().to(memory_format=torch.channels_last)
     if args.init:
         state = torch.load(args.init, map_location="cpu")
         state = widened(state) if args.joint and state["intro.weight"].shape[1] == 4 else state
+        if args.physics_cond:
+            state.pop("more.weight", None)
+            state.setdefault("physics.weight", torch.zeros_like(model.physics.weight, device="cpu"))
         state = stacked(state) if args.merged else state
         model.load_state_dict(several(state, args.burst, args.apart) if args.burst > 1 else state)
     else:
@@ -1723,38 +1778,91 @@ def main(args):
             raise SystemExit(f"no crops in {folder}: uv run pixel_shift.py")
         truths = TruthCrops(folder, sharp, args.size[-1] // args.bin, args.seed + step, "*", False)
 
+    if args.accelerator:
+        import accelerator
+
+        trajectory = json.loads(pathlib.Path(__file__).with_name("accelerator.json").read_text())
+        accel_rows = table([r["noise"] for r in trajectory])
+        parameters, balances, descriptors = (
+            torch.tensor(v, device="cuda")
+            for v in (
+                [r["parameters"] for r in trajectory],
+                [r["wb"] for r in trajectory],
+                [r["cooking"] for r in trajectory],
+            )
+        )
+
     def under_noise(clean, scene=None, steps=None):
         frames = 1 if steps is None else steps.shape[1]
         n, device = len(clean) // frames, clean.device
         under = scene or (lambda row: clean)
         each = (lambda values: values) if steps is None else (lambda values: values.repeat_interleave(frames, 0))
         of = (lambda row, fields=None: row) if steps is None else (lambda row, fields=None: framed(row, steps, fields))
-        row = of(drawn(n, device, levels, rows))
+        row = of(drawn(n, device, levels, rows, args.exp_mix))
         figures = lambda row: torch.stack([row["shot"].mean(1), (row["read"] ** 2).mean(1)], 1)
         laid, strong, known = (
             made_up_noise(under(row), row, args.offsets, args.tails, darks),
             strength(row),
             figures(row),
         )
+
+        def coefficients(row):
+            return torch.cat([row["shot"], row["read"].square()], 1)
+
+        per_plane = coefficients(row) if args.physics_cond else None
         if bank:
             real = torch.rand(n, 1, 1, device=device) < share
-            row = of(bank_drawn(n, clean.shape[-1], bank), bank[0])
+            row = of(bank_drawn(n, clean.shape[-1], bank, args.exp_mix), bank[0])
             laid = torch.where(each(real), bank_noise(under(row), row, args.offsets), laid)
             strong = torch.where(each(real).view(-1), strength(row), strong)
             known = torch.where(each(real).view(-1, 1), figures(row), known)
+            if args.physics_cond:
+                per_plane = torch.where(each(real).view(-1, 1), coefficients(row), per_plane)
         if cameras:
-            row = of(drawn(n, device, cameras, 1) | {"smoothed": torch.rand(n, device=device)})
+            row = of(drawn(n, device, cameras, 1, args.exp_mix) | {"smoothed": torch.rand(n, device=device)})
             smooth = torch.rand(n, 1, 1, device=device) < args.smoothed
             laid = torch.where(each(smooth), made_up_noise(under(row), row, args.offsets, args.tails, darks), laid)
             strong = torch.where(each(smooth).view(-1), strength(row), strong)
             known = torch.where(each(smooth).view(-1, 1), figures(row), known)
+            if args.physics_cond:
+                per_plane = torch.where(each(smooth).view(-1, 1), coefficients(row), per_plane)
         if body:
             mine = torch.rand(n, 1, 1, device=device) < body_share
-            row = of(dark_drawn(n, clean.shape[-1], body), body[0])
+            row = of(dark_drawn(n, clean.shape[-1], body, args.exp_mix), body[0])
             laid = torch.where(each(mine), dark_noise(under(row), row), laid)
             strong = torch.where(each(mine).view(-1), strength(row), strong)
             known = torch.where(each(mine).view(-1, 1), figures(row), known)
-        return laid, strong, known
+            if args.physics_cond:
+                per_plane = torch.where(each(mine).view(-1, 1), coefficients(row), per_plane)
+        meta = None
+        if args.physics_cond:
+            # Generic banks may have unknown cooking. Estimate their descriptors from the actual input.
+
+            blind = physics.estimate(pack(laid))
+            meta = torch.cat([per_plane, blind[:, 8:]], 1)
+        if args.accelerator:
+            pick = torch.randint(len(trajectory), (n,), device=device)
+            row = {k: v[pick] for k, v in accel_rows.items()}
+            dim = torch.minimum(
+                exposure_draw(n, device, args.exp_mix), LEVEL / (FLOOR * row["shot"].mean(1))
+            ).clamp_min(1)
+            row = of(dimmed(row, dim))
+            p = each(parameters[pick])
+            cooked = accelerator.sample(
+                under(row),
+                row,
+                each(balances[pick]),
+                p,
+                lambda x, r: made_up_noise(x, r, args.offsets, args.tails, None),
+            )
+            use = each(torch.rand(n, device=device) < 0.35)
+            laid = torch.where(use[:, None, None], cooked, laid)
+            known = torch.where(use[:, None], figures(row), known)
+            strong = torch.where(use, strength(row), strong)
+            if args.physics_cond:
+                measured_meta = torch.cat([row["shot"], row["read"].square(), each(descriptors[pick])], 1)
+                meta = torch.where(use[:, None], measured_meta, meta)
+        return laid, strong, known, meta
 
     def noisy_of(scene, steps=None):
         frames = 1 if steps is None else steps.shape[1]
@@ -1767,10 +1875,13 @@ def main(args):
     def at_white(noisy, gain):
         return torch.minimum(noisy, gain) if args.bright else noisy
 
-    def cleaned(noisy, apart=None, levels=None):
+    def cleaned(noisy, apart=None, levels=None, metadata=None):
         with torch.autocast("cuda", torch.bfloat16):
-            given = fed(model, noisy, apart, levels).contiguous(memory_format=torch.channels_last)
-            return made(model, compiled(given).float())
+            given = fed(model, noisy, apart, levels, metadata, augment=True).contiguous(
+                memory_format=torch.channels_last
+            )
+            runner = model if probe_gradients else compiled
+            return made(model, runner(given).float())
 
     @torch.no_grad()
     def taught(by, noisy):
@@ -1788,7 +1899,10 @@ def main(args):
         share = real.float().mean()
         return share * found + (1 - share) * loss_of(bench_raw.mosaiced(picture[~real]), clean[~real])
 
+    clipped = torch.zeros((), device="cuda")
+    interval = 0
     while step < args.steps:
+        probe_gradients = (step + 1) % 100 == 0 or (step + 1) % args.check == 0 or step + 1 == args.steps
         taken = int(args.joint * unbinned + lot.random()) if truths else 0
         pair, synthetic, moves = crops.batch(args.batch if big else args.batch + args.joint - taken)
         alone = big.batch(args.joint - taken)[0][:, 0] if big else pair[args.batch :, 0]
@@ -1796,16 +1910,21 @@ def main(args):
         synthetic = synthetic[: args.batch].view(-1, 1, 1)
         g = gains(clean, args.bright)
         clean, noisy = clean * g, noisy * g
+        metadata = None
         if synthetic.any():
-            noisy = torch.where(synthetic, under_noise(clean)[0], noisy)
+            synthetic_noisy, _, _, metadata = under_noise(clean)
+            noisy = torch.where(synthetic, synthetic_noisy, noisy)
+            if metadata is not None:
+                metadata = metadata.masked_fill(~synthetic.flatten()[:, None], float("nan"))
         noisy = at_white(noisy, g)
-        picture = cleaned(noisy)
+        picture = cleaned(noisy, metadata=metadata)
         if twin and not synthetic.all():
             loss = twinned(picture, clean, ~synthetic.view(-1), moves[: args.batch])
         else:
             loss = loss_of(bench_raw.mosaiced(picture), clean)
+        terms = {"native": loss}
         if teacher:
-            loss = loss + args.distil * picture_loss(picture, taught(teacher, noisy))
+            terms["native_teacher"] = args.distil * picture_loss(picture, taught(teacher, noisy))
         if args.joint:
             truth = bench_raw.full_colour(alone, args.bin)
             if taken:
@@ -1820,40 +1939,47 @@ def main(args):
             known = None
             if args.burst > 1:
                 seen, steps, empty, _, apart = burst(truth, args.burst)
-                noisy, strong, _ = noisy_of(seen, steps)
+                noisy, strong, _, _ = noisy_of(seen, steps)
                 noisy = noisy.view(len(truth), args.burst, *truth.shape[-2:])
                 noisy = at_white(torch.where(empty[:, :, None, None], noisy[:, :1], noisy), g[:, None])
                 told = slipped(apart, strong.view(len(truth), -1)) if args.apart else None
             elif count > 1:
                 seen, steps, _, _, _ = burst(truth, count, fewer=0, shake=HELD, bad=BAD)
-                noisy, _, known = noisy_of(seen, steps)
+                noisy, _, known, _ = noisy_of(seen, steps)
                 noisy, told = at_white(noisy.view(len(truth), count, *truth.shape[-2:]), g[:, None]), None
                 miss = torch.empty(len(truth), 1, 1, device=truth.device).uniform_(-MISTOLD, MISTOLD)
                 known = known.view(len(truth), count, 2) * 2**miss
             else:
-                noisy, told = at_white(noisy_of(truth)[0], g), None
-            picture = cleaned(noisy, told, known)
-            loss = loss + picture_loss(picture, truth)
+                noisy, _, _, metadata = noisy_of(truth)
+                noisy, told = at_white(noisy, g), None
+            picture = cleaned(noisy, told, known, metadata)
+            terms["rgb"] = picture_loss(picture, truth)
             if teacher and args.burst == 1 and not args.merged:
-                loss = loss + args.distil * picture_loss(picture, taught(teacher, noisy))
+                terms["rgb_teacher"] = args.distil * picture_loss(picture, taught(teacher, noisy))
             if args.textured:
                 look, (shown, wanted), still = textured(*developed(picture, truth), cover if printed else None)
                 if args.perceptual:
-                    loss = loss + args.perceptual * bench_raw.perceptual()(*look).mean()
+                    terms["perceptual"] = args.perceptual * bench_raw.perceptual()(*look).mean()
                 if args.calm:
-                    loss = loss + args.calm * torch.nn.functional.l1_loss(*still)
+                    terms["calm"] = args.calm * torch.nn.functional.l1_loss(*still)
             elif args.perceptual:
-                loss = loss + args.perceptual * perceptual_loss(picture, truth)
+                terms["perceptual"] = args.perceptual * perceptual_loss(picture, truth)
             if reader and printed:
-                loss = loss + args.reader * reader_loss(reader, picture[:printed], truth[:printed], cover, spin)
+                terms["reader"] = args.reader * reader_loss(reader, picture[:printed], truth[:printed], cover, spin)
             if critic:
                 if not args.textured:
                     shown, wanted = developed(picture, truth)
                 critic.requires_grad_(False)
-                loss = loss + args.adversarial * adversarial_loss(critic, shown)
+                terms["adversarial"] = args.adversarial * adversarial_loss(critic, shown)
         optimizer.zero_grad(set_to_none=True)
+        loss = sum(terms.values())
+        if probe_gradients:
+            with (out / "gradients.jsonl").open("a") as gradients:
+                print(json.dumps({"step": step + 1, "terms": term_gradients(terms, model)}), file=gradients)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+        clipped += norm.detach() > 0.5
+        interval += 1
         optimizer.step()
         if critic:
             critic.requires_grad_(True)
@@ -1875,7 +2001,7 @@ def main(args):
             mean_lpips = lambda by_iso: mean_of(by_iso, 1, 4)
             line = {
                 "step": step,
-                "loss": round(running.item() / args.check, 5),
+                "loss": round(running.item() / interval, 5),
                 "val_psnr": round(validate(average.module, val), 3) if val else float("nan"),
                 "gr3_psnr": mean_psnr(bench),
                 "gr3_by_iso": [round(psnr, 3) for psnr, _ in bench.values()],
@@ -1889,6 +2015,8 @@ def main(args):
                 "gr3_as_shot_fixed_by_iso": [round(psnr, 3) for psnr, _ in fixed.values()],
                 "seen_as_shot_fixed": mean_psnr(seen_fixed),
                 "lr": schedule.get_last_lr()[0],
+                "clip_fraction": clipped.item() / interval,
+                "pre_clip_norm": norm.item(),
                 "scenes": len(train),
                 "time": round(time.time()),
             }
@@ -1934,6 +2062,8 @@ def main(args):
             print(json.dumps(line), flush=True)
             log.write(json.dumps(line) + "\n")
             log.flush()
+            clipped.zero_()
+            interval = 0
             running.zero_()
             judging.zero_()
             state = {
@@ -1960,6 +2090,17 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--physics-cond", action="store_true", help="condition a joint single-frame model on noisy RGGB physics maps"
+    )
+    parser.add_argument(
+        "--accelerator", action="store_true", help="draw 35% of synthetic scenes from the fitted INBI cooking model"
+    )
+    parser.add_argument(
+        "--exp-mix",
+        action="store_true",
+        help="draw exposure multipliers 70/30 from [1,4] and [4,16] before the noise cap",
+    )
     parser.add_argument("--out", default="faithful")
     parser.add_argument("--steps", type=int, default=120000)
     parser.add_argument("--batch", type=int, default=8)

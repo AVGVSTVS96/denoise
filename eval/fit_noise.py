@@ -1,6 +1,7 @@
 """Every ladder camera's noise at every ISO, for train_raw.py --levels to draw whole rows from.
 
     uv run fit_noise.py 3 0        the first of three workers, one file a ladder into data/noise/fit
+    uv run fit_noise.py 3 0 --refresh  refit previously cached ladders with current metrics
     uv run fit_noise.py table      gather them into data/noise/cameras.json
 
 A row is one noisy frame against its camera's lowest ISO. Per colour plane: shot and read noise, the
@@ -148,8 +149,27 @@ def together(clean, noisy, gains):
     busy = sum(blocks(twins[plane]).std((1, 2)) for plane in (0, 1, 3))
     flattest = usable & (busy <= np.quantile(busy[usable], FLATTEST))
     noise = [part[flattest] - part[flattest].mean((1, 2), keepdims=True) for part in left]
+    if any(not np.isfinite(p).all() or not np.any(p) for p in noise):
+        return {}
     far = ties(noise, FAR)
-    return {} if max(far["across"] + far["down"]) > SCENE else ties(noise)
+    if max(far["across"] + far["down"]) > SCENE:
+        return {}
+    result = ties(noise)
+    green, other = noise[1:3]
+    norm = np.linalg.norm(green) * np.linalg.norm(other)
+    if norm > 0:
+        result["g1g2"] = float(np.sum(green * other) / norm)
+    result["kurtosis_flat"] = [float(scipy.stats.kurtosis(p, axis=None, fisher=False)) for p in noise]
+    freq = np.fft.fftfreq(BLOCK)
+    radius = np.hypot(freq[:, None], freq)
+    power = [(np.abs(np.fft.fft2(p)) ** 2).mean(0) for p in noise]
+
+    def ratio(psd):
+        low = psd[(radius > 0) & (radius < 0.2)].mean()
+        return float(psd[radius > 0.35].mean() / low) if low > 0 else None
+
+    result["hi_lo_psd"] = [ratio(power[0]), ratio((power[1] + power[2]) / 2), ratio(power[3])]
+    return result
 
 
 def ties(noise, apart=1):
@@ -195,9 +215,9 @@ def ladders():
             yield f"{site}--{camera}--{scene}", steps
 
 
-def fit(name, steps):
+def fit(name, steps, refresh=False):
     out = FITS / f"{name}.json"
-    if out.exists():
+    if out.exists() and not refresh:
         return
     site, camera, scene = name.split("--")
     (base, path), *rest = steps
@@ -214,7 +234,10 @@ def fit(name, steps):
             continue
         if row:
             rows.append({"camera": camera, "site": site, "scene": scene, "iso": iso, "base": base} | row)
-    out.write_text(json.dumps(rows))
+    if rows or not out.exists():
+        temporary = out.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(rows))
+        temporary.replace(out)
     print(name, [row["iso"] for row in rows], flush=True)
 
 
@@ -237,12 +260,12 @@ def table():
     print(len(kept), "of", len(rows), "rows from", len({row["camera"] for row in kept}), "cameras")
 
 
-def main(workers, worker):
+def main(workers, worker, refresh=False):
     FITS.mkdir(parents=True, exist_ok=True)
     cv2.setNumThreads(1)
     for name, steps in list(ladders())[worker::workers]:
         try:
-            fit(name, steps)
+            fit(name, steps, refresh)
         except (OSError, ValueError, rawpy.LibRawError, np.linalg.LinAlgError) as error:
             print(name, "failed", repr(error), flush=True)
 
@@ -251,4 +274,4 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["table"]:
         table()
     else:
-        main(int(sys.argv[1]), int(sys.argv[2]))
+        main(int(sys.argv[1]), int(sys.argv[2]), "--refresh" in sys.argv[3:])

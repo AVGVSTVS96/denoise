@@ -34,6 +34,7 @@ the diagonals, so its band is detail 3 to 4 px across; red's and blue's lie 2 px
 pixel did not measure.
 """
 
+import functools
 import itertools
 import math
 
@@ -168,7 +169,7 @@ def on_mosaic(result, truth, busy, textured):
     return {"psnr_mosaic": psnr.mean().item()} | found
 
 
-def measure(result, truth, flat, busy, textured=None):
+def measure(result, truth, flat, busy, textured=None, *, eval_v2=False):
     """What a result (N, 3, H, W) is against its truth, band by band:
 
     left (5, 3): in the flat region, the spread of what a band holds that does not follow the truth's
@@ -196,6 +197,11 @@ def measure(result, truth, flat, busy, textured=None):
     left = (xx / size - (x / size) ** 2 - together**2 / (yy / size - (y / size) ** 2)).clamp(min=0).sqrt()
     kept, invented = held(rough)
     found = {"left": left.tolist(), "kept": kept.tolist(), "invented": invented.tolist()}
+    if eval_v2:
+        if textured is None:
+            textured = texture(truth, flat)
+            return found | measure_v2(result, truth, flat, textured)
+        found.update(measure_v2(result, truth, flat, textured))
     if textured is None:
         return found
     texture_kept, texture_wrong = held(woven)
@@ -214,3 +220,60 @@ def dials(found, view="2x"):
     noise = ((left[:, 0] * bright) ** 2).sum() + ((left[:, 1:] * tint[:, None]) ** 2).sum()
     weighed = lambda band: ((torch.tensor(found[band]) * bright).sum() / bright.sum()).item()
     return noise.sqrt().item(), weighed("kept"), weighed("invented")
+
+
+def masked_psd(result, truth, mask, side=16):
+    """Output/reference luma energy in three radial octaves on wholly masked Hann windows."""
+    tiles = lambda x: x.unfold(-2, side, side // 2).unfold(-2, side, side // 2)
+    if min(result.shape[-2:]) < side:
+        return [None] * 3
+    freq = torch.fft.fftfreq(side, device=result.device)
+    radius = torch.hypot(freq[:, None], freq)
+    hann = torch.hann_window(side, periodic=False, device=result.device)
+
+    def spectral(image):
+        power = image.new_zeros(side, side, dtype=torch.float32)
+        for rgb, region in zip(image.split(4), mask.split(4)):
+            part = tiles(planes(rgb)[:, :1])[tiles(region).all((-1, -2))]
+            if len(part):
+                centered = part - part.mean((-1, -2), keepdim=True)
+                power += torch.fft.fft2(centered * hann * hann[:, None]).abs().square().sum(0)
+        return torch.stack([power[(radius >= lo) & (radius < 2 * lo)].sum() for lo in (0.0625, 0.125, 0.25)])
+
+    a, b = spectral(result), spectral(truth)
+    return [float(x / y) if y > 0 else None for x, y in zip(a, b)]
+
+
+@functools.lru_cache(maxsize=2)
+def dists_model(device):
+    try:
+        from DISTS_pytorch import DISTS
+    except ImportError:
+        try:
+            import pyiqa
+        except ImportError:
+            from dists_metric import Dists
+
+            return Dists().to(device).eval()
+        return pyiqa.create_metric("dists", device=device).eval()
+    # The released wheel installs its learned alpha/beta as a distribution data file.
+    from importlib.resources import files
+
+    model = DISTS(load_weights=False)
+    with files("DISTS_pytorch").joinpath("weights.pt").open("rb") as f:
+        state = torch.load(f, map_location="cpu", weights_only=True)
+    with torch.no_grad():
+        model.alpha.copy_(state["alpha"])
+        model.beta.copy_(state["beta"])
+    return model.to(device).eval()
+
+
+@torch.no_grad()
+def measure_v2(result, truth, flat, textured):
+    model = dists_model(result.device)
+    distance = torch.cat([model(a, b).reshape(-1) for a, b in zip(result.split(2), truth.split(2))]).mean().item()
+    return {
+        "dists": distance,
+        "texture_psd": masked_psd(result, truth, textured),
+        "flat_psd": masked_psd(result, truth, flat),
+    }

@@ -565,14 +565,25 @@ def own(weights, folder, clean):
     model = small_print.trained(weights)
     paths = sorted(path for path in folder.iterdir() if path.is_file())[: max(train_raw.slots(model), 2)]
     picked, *later = (raw_pairs.mosaic(path) for path in paths)
-    moved_onto, apart = (np.stack(part) for part in zip(*(onto(picked, frame) for frame in later)))
-    burst = np.stack([picked, *moved_onto])
+    one = train_raw.denoise(model, picked)
+    results = dict.fromkeys(("one", "merged", "burst"), one)
+    if later:
+        if hasattr(model, "more"):
+            import physics
+
+            raw = np.stack([picked, *later])
+            levels = []
+            for frame in raw:
+                packed = train_raw.pack(torch.from_numpy(frame)[None])
+                stats = physics.estimate(packed)[0]
+                levels.append([stats[:4].mean().item(), stats[4:8].mean().item()])
+            results["burst"] = train_raw.denoise(model, raw, levels=levels)
+        moved_onto, apart = (np.stack(part) for part in zip(*(onto(picked, frame) for frame in later)))
+        burst = np.stack([picked, *moved_onto])
+        results["merged"] = train_raw.denoise(model, burst.mean(0))
+        if not hasattr(model, "more"):
+            results["burst"] = train_raw.denoise(model, burst, apart=apart)
     wb, matrix = (torch.from_numpy(part) for part in bench_raw.colour(paths[0]))
-    results = {
-        "one": train_raw.denoise(model, picked),
-        "merged": train_raw.denoise(model, burst.mean(0)),
-        "burst": train_raw.denoise(model, burst, apart=apart),
-    }
     develop = lambda result, way=None: bench_raw.develop(torch.from_numpy(result)[None], wb, matrix, way)
     pictures = {name: develop(result) for name, result in results.items()}
     exposures = dict.fromkeys(pictures, 0.108 / pictures["one"].median())

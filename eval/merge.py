@@ -42,7 +42,7 @@ sum holds more of: so where the frame's usual ratio, the median over its tiles, 
 ratio is taken against it, up to EXCUSED times. A frame's weight is its trust times the
 reference's noise over its own, so a noisier frame counts less: the weight is in reference
 frames' worth of light. Before any of this merged() brings each later frame to the reference's
-brightness, by their means: two exposures of a scene are seldom quite as bright.
+brightness, by median ratios on well-exposed blocks: two exposures of a scene are seldom quite as bright.
 
 Merge (gathered()). A mosaic cannot be moved by a fraction of a pixel without resampling each colour
 from samples two pixels apart, which costs fine print its letters. So nothing is resampled: each
@@ -77,7 +77,9 @@ def blurred(planes, width):
     reach = math.ceil(3 * width)
     taps = torch.exp(-0.5 * (torch.arange(-reach, reach + 1, dtype=planes.dtype, device=planes.device) / width) ** 2)
     taps = taps / taps.sum()
-    wide = torch.nn.functional.pad(planes.flatten(0, 1)[:, None], (reach,) * 4, mode="reflect")
+    wide = torch.nn.functional.pad(
+        planes.flatten(0, 1)[:, None], (reach,) * 4, mode="reflect" if min(planes.shape[-2:]) > reach else "replicate"
+    )
     across = torch.nn.functional.conv2d(wide, taps.view(1, 1, 1, -1))
     return torch.nn.functional.conv2d(across, taps.view(1, 1, -1, 1)).view_as(planes)
 
@@ -139,7 +141,8 @@ def matched(reference, frame, start, reach):
     down = (y + each[:, 1:] + moves[:, 1].view(1, -1, 1, 1)).clamp(0, height - 1)
     there = frame.flatten(1).gather(1, (down * width + across).flatten(1)).view_as(across)
     cost = torch.nn.functional.adaptive_avg_pool2d((reference - there).abs(), start.shape[-2:])
-    best = (cost * (1 + PULL * moves.to(cost).norm(dim=1).view(1, -1, 1, 1))).argmin(1)
+    distance = moves.to(cost).norm(dim=1).view(1, -1, 1, 1)
+    best = (cost + PULL * distance * cost.clamp_min(1e-12)).argmin(1)
     return start + moves.to(start)[best].permute(0, 3, 1, 2)
 
 
@@ -162,12 +165,15 @@ def stepped(reference, frame, offsets, spare):
     across, down = (wide[..., 1:-1, 2:] - wide[..., 1:-1, :-2]) / 2, (wide[..., 2:, 1:-1] - wide[..., :-2, 1:-1]) / 2
     rest = reference - there
     counted = inside & (rest * rest <= SPARE**2 * spare + STRAY**2 * (across * across + down * down))
-    sums = pooled(torch.cat([across * across, across * down, down * down, across * rest, down * rest], 1) * counted)
+    products = torch.cat([across * across, across * down, down * down, across * rest, down * rest], 1)
+    sums = pooled(torch.where(counted, products, 0))
     xx, xy, yy, xr, yr = sums.unbind(1)
     damp = DAMP * (xx + yy).mean((-2, -1), keepdim=True) + 1e-20
     xx, yy = xx + damp, yy + damp
-    found = torch.stack([yy * xr - xy * yr, xx * yr - xy * xr], 1) / (xx * yy - xy * xy)[:, None]
-    return offsets + found
+    det = xx * yy - xy * xy
+    valid = det.isfinite() & (det > (xx * yy).abs() * 1e-6) & (det > 1e-30)
+    found = torch.stack([yy * xr - xy * yr, xx * yr - xy * xr], 1) / torch.where(valid, det, 1)[:, None]
+    return offsets + torch.where(valid[:, None] & found.isfinite(), found, 0)
 
 
 def noise(levels, frames):
@@ -198,12 +204,13 @@ def trusted(soft, offsets, spare, share):
     box = lambda planes: torch.nn.functional.avg_pool2d(planes, NEAR, 1, NEAR // 2, count_include_pad=False)
     apart = box((there.view(n, later, height, width) - soft[:, :1]) ** 2)
     allowed = box(spare + SLACK**2 * (across * across + down * down))
-    far = apart / allowed
+    far = apart / allowed.clamp_min(1e-20)
     usual = torch.nn.functional.adaptive_avg_pool2d(far, tiles(height, width)).flatten(2).median(2).values
     far = far / usual.clamp(1, EXCUSED)[..., None, None]
     trust = ((HIGH - far) / (HIGH - LOW)).clamp(0, 1) * inside.view(n, later, height, width)
     least = -torch.nn.functional.max_pool2d(-trust, NEAR, 1, NEAR // 2)
-    return (least * share)[:, :, None]
+    weights = least * share
+    return torch.where(weights.isfinite() & (weights > 0), weights, 0)[:, :, None]
 
 
 def flows(frames, levels):
@@ -214,7 +221,7 @@ def flows(frames, levels):
     shot, read = noise(levels, frames)
     fine = grey(frames)
     light = torch.nn.functional.avg_pool2d(fine[:, :1], NEAR, 1, NEAR // 2, count_include_pad=False)
-    varied = shot * torch.maximum(light, shot) + read
+    varied = (shot * torch.maximum(light, shot) + read).clamp_min(1e-20)
     both = (varied[:, :1] + varied[:, 1:]) / 4
     depth = max(1, int(math.log2(min(fine.shape[-2:]) / TILE)) + 1)
     pyramid = [band(torch.nn.functional.avg_pool2d(fine, 2**level)) for level in range(depth)]
@@ -266,7 +273,9 @@ def gathered(frames, offsets, weights):
             counted = (1 - (at_x - tap_x).abs()) * (1 - (at_y - tap_y).abs()) * inside * share
             tap_x, tap_y = tap_x.clamp(0, width - 1), tap_y.clamp(0, height - 1)
             sample = later.gather(1, (tap_y * width + tap_x).long().flatten(1)).view_as(counted)
-            sums[0].scatter_add_(1, colour(tap_x, tap_y)[:, None], (counted * sample)[:, None])
+            sums[0].scatter_add_(
+                1, colour(tap_x, tap_y)[:, None], torch.where(counted > 0, counted * sample, 0)[:, None]
+            )
             sums[1].scatter_add_(1, colour(tap_x, tap_y)[:, None], counted[:, None])
     sums = sums.view(2, n, count - 1, 3, height, width).sum(2)
     return total + sums[0], weight + sums[1]
@@ -276,14 +285,24 @@ def merged(frames, levels):
     """Bursts (N, frames, H, W), the reference first, lined up and merged: gathered()'s sums and
     weights. levels is each frame's shot and read noise, (frames, 2) or (N, frames, 2), on the
     frames' own scale: variance = shot * brightness + read. Each later frame is first brought to
-    the reference's brightness, its mean to the reference's, and its noise with it."""
+    the reference's brightness using common unsaturated blocks, and its noise is rescaled with it."""
     if frames.shape[1] == 1:
         return gathered(frames, None, None)
     shot, read = noise(levels, frames)
-    mean = frames.mean((-2, -1), keepdim=True)
-    gain = mean[:, :1] / mean.clamp(min=1e-12)
+    side = min(16, *frames.shape[-2:])
+    pool = lambda x: torch.nn.functional.avg_pool2d(x, side, side)
+    avg = pool(frames)
+    valid = (avg > (3 * read.clamp_min(0).sqrt() / side).clamp_min(1e-4)) & (pool((frames >= 0.98).float()) == 0)
+    ratios = avg[:, :1] / avg.clamp_min(1e-12)
+    gain = ratios.masked_fill(~(valid & valid[:, :1]), float("nan")).flatten(2).nanmedian(2).values[..., None, None]
+    reliable = gain.isfinite() & (gain > 0)
+    gain = torch.cat([torch.ones_like(gain[:, :1]), torch.where(reliable, gain, 1)[:, 1:]], 1)
     frames = frames * gain
-    return gathered(frames, *flows(frames, torch.cat([shot * gain, read * gain**2], -1).flatten(2)))
+    offsets, weights = flows(frames, torch.cat([shot * gain, read * gain**2], -1).flatten(2))
+    # Unobservable photometry is safe only where both measurements agree.
+    agree = (frames[:, 1:] - frames[:, :1]).abs() <= 3 * (read[:, 1:] + read[:, :1]).clamp_min(0).sqrt() + 1e-6
+    usable = reliable[:, 1:] | (grey(agree.float()) == 1)
+    return gathered(frames, offsets, torch.where(usable[:, :, None], weights, 0))
 
 
 def mosaic(total, weight):
